@@ -1,5 +1,9 @@
 from copy import deepcopy
 import unittest
+from pathlib import Path
+import tempfile
+
+import matplotlib.pyplot as plt
 from unittest.mock import patch
 
 import numpy as np
@@ -14,15 +18,15 @@ class WorkflowTests(unittest.TestCase):
     def run_signal(self, rng=None):
         if rng is None:
             rng = np.random.default_rng(self.config["noise"]["seed"])
-        return main.run(self.config, rng)
+        return main.RecordTransient(self.config, rng=rng).run()
 
     def test_dummy_uses_settings_and_skips_all_hardware(self):
         self.config["mode"]["dummy"] = True
         self.config["noise"]["enabled"] = False
         self.config["waveform"].update(fundamental_hz=50_000, phase_rad=np.pi / 2, amplitude_v=0.4)
         with (
-            patch.object(main, "upload_signal") as upload,
-            patch.object(main, "capture_signal") as capture,
+            patch.object(main.RecordTransient, "upload_signal") as upload,
+            patch.object(main.RecordTransient, "capture_signal") as capture,
             patch("socket.create_connection", side_effect=AssertionError("Unexpected network")),
         ):
             times, volts = self.run_signal()
@@ -34,7 +38,7 @@ class WorkflowTests(unittest.TestCase):
         upload.assert_not_called()
         capture.assert_not_called()
 
-    def test_hardware_forwards_connection_and_acquisition_settings(self):
+    def test_main_passes_config_and_uploads_before_capture(self):
         self.config["mode"]["dummy"] = False
         self.config["connection"].update(host="test-board", port=5001, socket_timeout_s=7)
         self.config["acquisition"].update(decimation=128, pre_trigger_s=0.002)
@@ -42,18 +46,18 @@ class WorkflowTests(unittest.TestCase):
         capture = (np.arange(3), np.zeros(3))
         order = []
         with (
-            patch.object(main, "prepare_signal", return_value=(None, samples)),
-            patch.object(main, "upload_signal", side_effect=lambda *a, **kw: order.append("upload")) as upload,
-            patch.object(main, "capture_signal", side_effect=lambda **kw: order.append("capture") or capture) as receive,
+            patch.object(main.RecordTransient, "prepare_signal", return_value=(None, samples)),
+            patch.object(main.RecordTransient, "upload_signal", autospec=True,
+                         side_effect=lambda *a: order.append("upload")) as upload,
+            patch.object(main.RecordTransient, "capture_signal", autospec=True,
+                         side_effect=lambda *a: order.append("capture") or capture) as receive,
         ):
             self.assertIs(self.run_signal(), capture)
         self.assertEqual(order, ["upload", "capture"])
-        for call in (upload.call_args, receive.call_args):
-            self.assertEqual(call.kwargs["host"], "test-board")
-            self.assertEqual(call.kwargs["port"], 5001)
-            self.assertEqual(call.kwargs["socket_timeout_s"], 7)
-        self.assertEqual(receive.call_args.kwargs["decimation"], 128)
-        self.assertEqual(receive.call_args.kwargs["pre_trigger_s"], 0.002)
+        instance = upload.call_args.args[0]
+        self.assertIs(receive.call_args.args[0], instance)
+        self.assertIs(upload.call_args.args[1], samples)
+        self.assertEqual(instance.config, self.config)
 
     def test_reusing_generator_produces_fresh_reproducible_noise(self):
         self.config["mode"]["dummy"] = True
@@ -67,23 +71,31 @@ class WorkflowTests(unittest.TestCase):
 
     def test_protocol_duration_is_checked_before_hardware(self):
         self.config["waveform"]["duration_s"] = 0.1
-        with patch.object(main, "upload_signal") as upload:
+        with patch.object(main.RecordTransient, "upload_signal") as upload:
             with self.assertRaises(ValueError):
                 self.run_signal()
         upload.assert_not_called()
 
-    def test_main_uses_output_and_plot_settings(self):
-        self.config["output"].update(save_data=True, directory="custom-output")
+    def test_main_uses_class_to_save_and_plot(self):
+        self.config["output"]["save_data"] = True
         self.config["plot"].update(enabled=True, linewidth=1.2)
-        with (
-            patch.object(main, "run", return_value=(np.arange(3), np.zeros(3))),
-            patch.object(main, "save_signal") as save,
-            patch.object(main, "plot_signal") as plot,
-        ):
-            main.main(self.config)
-        save.assert_called_once()
-        self.assertEqual(save.call_args.args[2].parent, main.CONFIG_PATH.parent / "custom-output")
-        self.assertEqual(plot.call_args.kwargs["linewidth"], 1.2)
+        times, volts = np.arange(3), np.array([0.1, 0.2, 0.3])
+        with tempfile.TemporaryDirectory() as directory:
+            self.config["output"]["directory"] = directory
+            with (
+                patch.object(main.RecordTransient, "run", return_value=(times, volts)),
+                patch("src.transient.plt.show"),
+            ):
+                main.main(self.config)
+            paths = list(Path(directory).glob("capture_*.csv"))
+            self.assertEqual(len(paths), 1)
+            np.testing.assert_array_equal(np.loadtxt(paths[0], delimiter=",", skiprows=1),
+                                          np.column_stack((times, volts)))
+            fig = plt.gcf()
+            try:
+                self.assertEqual(fig.axes[0].lines[0].get_linewidth(), 1.2)
+            finally:
+                plt.close(fig)
 
     def test_debug_duration_frequency_and_decay_scaling(self):
         self.config["mode"]["dummy"] = True
@@ -95,3 +107,14 @@ class WorkflowTests(unittest.TestCase):
         expected = self.config["waveform"]["amplitude_v"] * np.exp(-times / 0.3) * (2 / np.pi) * np.arcsin(
             np.sin(2 * np.pi * 1050 * times))
         np.testing.assert_allclose(volts, expected)
+
+    def test_main_constructs_processor_without_automatic_analysis(self):
+        self.config["mode"]["dummy"] = True
+        self.config["output"]["save_data"] = False
+        self.config["plot"]["enabled"] = False
+        with (
+            patch("socket.create_connection", side_effect=AssertionError("Unexpected network")),
+            patch("src.data_processor.get_window", side_effect=AssertionError("Unexpected window")),
+            patch.object(main.DataProcessor, "dft", side_effect=AssertionError("Unexpected FFT")),
+        ):
+            main.main(self.config)

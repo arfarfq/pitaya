@@ -27,7 +27,8 @@ class ConfigTests(unittest.TestCase):
         ):
             namespace = runpy.run_path(str(CONFIG_PATH.parent / "main.py"))
             import numpy as np
-            times, volts = namespace["run"](config, np.random.default_rng(config["noise"]["seed"]))
+            experiment = namespace["RecordTransient"](config, np.random.default_rng(config["noise"]["seed"]))
+            times, volts = experiment.run()
         self.assertIs(namespace["DEFAULTS"], config)
         self.assertNotIn("DURATION_S", namespace)
         self.assertEqual(len(volts), 16384)
@@ -46,7 +47,7 @@ from src.config import CONFIG_PATH, DEFAULTS
 from src.data_processor import DataProcessor
 
 assert CONFIG_PATH.is_file()
-processor = DataProcessor(np.arange(16) * 1e-6, np.ones(16))
+processor = DataProcessor(np.arange(16) * 1e-6, np.ones(16), DEFAULTS)
 assert processor.padding_factor == DEFAULTS['fft']['padding_factor']
 assert processor.cutoff_khz == DEFAULTS['fft']['cutoff_khz']
 frequencies, amplitudes = processor.dft()
