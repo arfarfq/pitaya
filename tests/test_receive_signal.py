@@ -4,7 +4,9 @@ from unittest.mock import patch
 
 import numpy as np
 
-from src import receive_signal
+from copy import deepcopy
+from src import transient as receive_signal
+from src.config import DEFAULTS
 
 
 CAPTURE_SETTINGS = dict(port=5000, adc_rate_hz=64_000_000, decimation=64,
@@ -32,12 +34,20 @@ class FakeSocket:
 
 
 class ReceiveSignalTests(unittest.TestCase):
-    def capture(self, sock):
+    def capture(self, sock, duration_s=8e-6):
+        config = deepcopy(DEFAULTS)
+        config["waveform"].update(duration_s=duration_s, min_duration_s=1e-6)
+        config["connection"]["host"] = "test-board"
+        for key in ("port", "socket_timeout_s"):
+            config["connection"][key] = CAPTURE_SETTINGS[key]
+        for key, value in CAPTURE_SETTINGS.items():
+            if key not in ("port", "socket_timeout_s"):
+                config["acquisition"][key] = value
         with (
             patch.object(receive_signal.socket, "create_connection", return_value=sock),
             patch.object(receive_signal.time, "sleep"),
         ):
-            return receive_signal.capture_signal("test-board", duration_s=8e-6, **CAPTURE_SETTINGS)
+            return receive_signal.RecordTransient(config).capture_signal()
 
     def test_capture_wraps_in_time_order_and_preserves_uploaded_waveform(self):
         # Final write at 29 in a 32-sample ring: oldest sample is at 30.
@@ -99,5 +109,5 @@ class ReceiveSignalTests(unittest.TestCase):
                 receive_signal.socket, "create_connection"
             ) as connect:
                 with self.assertRaises(ValueError):
-                    receive_signal.capture_signal("test-board", duration_s=duration, **CAPTURE_SETTINGS)
+                    self.capture(FakeSocket(""), duration_s=duration)
                 connect.assert_not_called()

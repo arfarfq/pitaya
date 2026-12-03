@@ -1,8 +1,7 @@
 # Units are seconds, volts, Hz, and samples unless a key says otherwise.
 # Edit this file, then run: uv run python main.py
 # Relative output paths are resolved against this file's directory.
-mode:
-  dummy: false # true prepares locally without upload or acquisition
+mode: Dummy # Dummy, Saved_Data_Mode, or Experimental
 
 connection:
   host: rp-f0f7aa.local
@@ -10,6 +9,7 @@ connection:
   socket_timeout_s: 5.0
 
 waveform:
+  type: triangle # triangle or sine
   one_second: false # debug mode scales time and divides frequency by the factor below
   debug_time_factor: 100
   fundamental_hz: 105000
@@ -37,9 +37,13 @@ acquisition:
   poll_interval_s: 0.01
   read_block_samples: 8192
 
-output:
-  save_data: true
+saved_data:
   directory: outputs
+  pattern: "capture_*.csv"
+
+output:
+  save_data: true # write NPZ, metadata, measurements and figures for each run
+  directory: outputs/results
 
 plot:
   enabled: true
@@ -55,10 +59,18 @@ fft:
   window: blackmanharris
 
 averaging:
-  N: null # number of captures to average (None means all)
-  method: complex # 'complex', 'amplitude', or 'power'
-  normalize: true # normalize each capture's spectrum before averaging
-  rms: false # compute the RMS of the amplitude spectra instead of the mean
+  N: null # saved: all files; generated/acquired: maximum requested count below
+  counts: [1, 4, 16, 64, 256] # cumulative batches from the same sequence
+
+analysis:
+  noise_band_khz: [600, 650] # choose a signal-free band within the FFT range
+  peak_search_khz: 5 # half-width around each expected harmonic
+  harmonic_orders: [1, 3, 5, 7]
+  # Frequencies above are divided by debug_time_factor in one_second mode.
+
+study:
+  enabled: false # optional noise-condition sweep in Dummy or Experimental
+  snr_db: [null, 20, 10, 0] # null means no deliberately added noise
 
 decay:
   expected_frequency_hz: 100000

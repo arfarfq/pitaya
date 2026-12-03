@@ -34,6 +34,8 @@ class RecordTransient:
         self.generated_samples = None
         self.time_s = None
         self.voltage_v = None
+        self.normalization_factor = 1.0
+        self.noise_sigma = 0.0
 
     # Waveform preparation.
 
@@ -72,6 +74,16 @@ class RecordTransient:
         )
         # Apply the decaying envelope here; the DAC amplitude is applied later.
         return time_s, np.exp(-time_s / tau_s) * triangle
+
+    def generate_sine(self):
+        """Return the decaying sinusoidal control on the same generator grid."""
+        time_s, _ = self.generate_triangle()  # reuse time-grid and parameter checks
+        waveform = self.config["waveform"]
+        frequency = waveform["fundamental_hz"] / self.factor
+        tau = waveform["decay_time_s"] * self.factor
+        samples = np.exp(-time_s / tau) * np.sin(
+            2 * np.pi * frequency * time_s + waveform["phase_rad"])
+        return time_s, samples
 
     def generate_square(self, start_s, width_s, high, low):
         """Return a control pulse with explicit timing (seconds) and normalized levels."""
@@ -125,6 +137,8 @@ class RecordTransient:
         if not np.all(np.isfinite(noisy)) or np.any(np.abs(noisy) > 1):
             raise ValueError("noisy waveform exceeds DAC range; use a higher SNR")
 
+        self.normalization_factor = float(scale)
+        self.noise_sigma = float(sigma)
         return noisy
 
     def prepare_signal(self):
@@ -134,7 +148,15 @@ class RecordTransient:
         # A new preparation invalidates data from the previous run.
         self.generated_time_s = self.generated_samples = None
         self.time_s = self.voltage_v = None
-        times, samples = self.generate_triangle()
+        self.normalization_factor = 1.0
+        self.noise_sigma = 0.0
+        waveform_type = self.config["waveform"].get("type", "triangle")
+        if waveform_type == "triangle":
+            times, samples = self.generate_triangle()
+        elif waveform_type == "sine":
+            times, samples = self.generate_sine()
+        else:
+            raise ValueError("waveform.type must be triangle or sine")
         if self.config["noise"]["enabled"]:
             samples = self.add_white_noise(samples)
         self.generated_time_s, self.generated_samples = times, samples
@@ -314,7 +336,7 @@ class RecordTransient:
         figsize = tuple(plot["figsize"])
         linewidth = plot["linewidth"]
         grid_alpha = plot["grid_alpha"]
-        title = "Generated waveform (dummy)" if self.config["mode"]["dummy"] else "Hardware capture"
+        title = "Generated waveform (dummy)" if self.config["mode"] == "Dummy" else "Hardware capture"
         fig, ax = plt.subplots(figsize=figsize, layout="constrained")
         # Convert only the display axis; stored timestamps stay in seconds.
         ax.plot(np.asarray(time_s) * 1000, voltage_v, linewidth=linewidth)
@@ -344,9 +366,11 @@ class RecordTransient:
         if not math.isfinite(amplitude_v) or not 0 < amplitude_v <= 1:
             raise ValueError("amplitude_v must be greater than 0 and at most 1 V")
         
+        if self.config["mode"] not in ("Dummy", "Experimental"):
+            raise ValueError("RecordTransient.run() requires Dummy or Experimental mode")
         times, samples = self.prepare_signal()
 
-        if self.config["mode"]["dummy"]:
+        if self.config["mode"] == "Dummy":
             # Return the generated voltage directly, without opening any sockets.
             self.time_s, self.voltage_v = times, amplitude_v * samples
             return self.time_s, self.voltage_v

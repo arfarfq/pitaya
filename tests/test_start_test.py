@@ -3,22 +3,31 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
-from src import start_test
+from copy import deepcopy
+from src import transient as start_test
+from src.config import DEFAULTS
 
 
 def triangle(duration_s=0.010, tau_s=0.003, phase_rad=0.0, *, fundamental_hz=105_000):
-    return start_test.generate_triangle(duration_s, tau_s, phase_rad,
-                                       fundamental_hz=fundamental_hz, waveform_samples=16384)
+    config = deepcopy(DEFAULTS)
+    config["waveform"].update(duration_s=duration_s, decay_time_s=tau_s,
+                              phase_rad=phase_rad, fundamental_hz=fundamental_hz,
+                              max_duration_s=max(0.010, duration_s))
+    return start_test.RecordTransient(config).generate_triangle()
 
 
 def add_noise(samples, snr_db=20.0, *, rng=None):
-    return start_test.add_white_noise(samples, snr_db, headroom_sigma=6, rng=rng)
+    config = deepcopy(DEFAULTS)
+    config["noise"].update(snr_db=snr_db, headroom_sigma=6)
+    return start_test.RecordTransient(config, rng=rng).add_white_noise(samples)
 
 
 def send(samples, host, port=5000, **kwargs):
-    settings = dict(duration_s=0.010, amplitude_v=0.8, socket_timeout_s=5)
-    settings.update(kwargs)
-    return start_test.upload_signal(samples, host, port, **settings)
+    config = deepcopy(DEFAULTS)
+    config["connection"].update(host=host, port=port,
+                                socket_timeout_s=kwargs.pop("socket_timeout_s", 5))
+    config["waveform"].update(kwargs)
+    return start_test.RecordTransient(config).upload_signal(samples)
 
 
 class WhiteNoiseTests(unittest.TestCase):
@@ -62,7 +71,7 @@ class WhiteNoiseTests(unittest.TestCase):
             ):
                 clean = triangle()[1]
                 samples = add_noise(clean) if enabled else clean.copy()
-                with patch.object(start_test, "add_white_noise") as add_noise_mock:
+                with patch.object(start_test.RecordTransient, "add_white_noise") as add_noise_mock:
                     send(samples, "test-board")
                     add_noise_mock.assert_not_called()
                 commands = connect.return_value.__enter__.return_value.sendall.call_args_list

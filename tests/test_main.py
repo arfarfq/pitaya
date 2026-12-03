@@ -17,7 +17,11 @@ class SavedCaptureWorkflowTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.config = deepcopy(main.DEFAULTS)
-        self.config["output"]["directory"] = self.directory.name
+        self.config["saved_data"]["directory"] = self.directory.name
+        self.config["output"]["save_data"] = False
+        self.config["averaging"]["counts"] = [1, 4, 16]
+        self.config["analysis"]["noise_band_khz"] = [200, 240]
+        self.config["waveform"]["fundamental_hz"] = 125000
         self.config["plot"]["enabled"] = False
         self.config["fft"].update(window="boxcar", padding_factor=1, cutoff_khz=None)
         self.time = np.arange(128) * 1e-6
@@ -62,8 +66,9 @@ class SavedCaptureWorkflowTests(unittest.TestCase):
     def test_plot_contains_six_comparison_axes(self):
         self.save_capture("capture_1.csv", self.voltage)
         self.config["plot"]["enabled"] = True
-        with patch("main.plt.show") as show:
+        with patch("main.plt.show") as show, patch("main.plt.close"):
             main.main(self.config)
+            figures = [plt.figure(number) for number in plt.get_fignums()]
+            self.assertTrue(any(len(figure.axes) == 6 for figure in figures))
         show.assert_called_once()
-        self.assertEqual(len(plt.gcf().axes), 6)
         plt.close("all")
