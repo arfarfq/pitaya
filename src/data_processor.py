@@ -1,116 +1,111 @@
-"""FFT analysis of captured time (seconds) and voltage (volts) arrays."""
-
-from copy import deepcopy
-from numbers import Integral, Real
+"""Single-record FFT and the four protocol averaging methods."""
 
 import numpy as np
-from scipy.signal import detrend as detrend_signal
 from scipy.signal.windows import get_window
+from dataclasses import dataclass
+
+@dataclass
+class Capture:
+    """One measurement: time (s), voltage (V), and its normalized complex FFT."""
+    time_s: np.ndarray
+    voltage_v: np.ndarray
+    frequency_khz: np.ndarray = None
+    spectrum: np.ndarray = None
+
+    def __post_init__(self):
+        self.time_s = np.array(self.time_s, dtype=float, copy=True)
+        self.voltage_v = np.array(self.voltage_v, dtype=float, copy=True)
 
 
 class DataProcessor:
-    """Process one capture using a fixed copy of its configuration.
-
-    Construction copies the input only. The first dft() call reads config['fft'],
-    prepares the signal/window and calculates the spectrum. Later calls return
-    the cached frequency (kHz) and one-sided peak amplitude (V) arrays.
-    """
-
-    def __init__(self, x, y, config):
-        self._config = deepcopy(config)
-        self.x, self.y = self._prepare_capture(x, y)
-        self.dft_freq = None
-        self.dft_mag = None
-
-    @staticmethod
-    def _prepare_capture(x, y):
-        x = np.array(x, dtype=float, copy=True)
-        y = np.array(y, dtype=float, copy=True)
-        if x.ndim != 1 or y.ndim != 1 or x.size != y.size or x.size < 2:
-            raise ValueError("x and y must be matching one-dimensional arrays with at least two samples")
-        if not np.isfinite(x).all() or not np.isfinite(y).all():
-            raise ValueError("x and y must contain only finite samples")
-        intervals = np.diff(x)
-        if not np.isfinite(intervals).all() or np.any(intervals <= 0) or not np.isfinite(intervals.mean()):
-            raise ValueError("timestamps must be strictly increasing with finite sampling intervals")
-        # Keep cached results consistent even if the caller later edits its arrays.
-        x.setflags(write=False)
-        y.setflags(write=False)
-        return x, y
-
-    @property
-    def config(self):
-        """Return a copy: changing FFT settings requires a new processor."""
-        return deepcopy(self._config)
-
-    @property
-    def dt_seconds(self):
-        """Assume uniform sampling; retain timestamps without resampling."""
-        return float(np.diff(self.x).mean())
-
-    @property
-    def padding_factor(self):
-        return self._config["fft"]["padding_factor"]
-
-    @property
-    def cutoff_khz(self):
-        return self._config["fft"]["cutoff_khz"]
+    def __init__(self, data, config):
+        """Process a Capture directly; all record arrays live in data."""
+        self.data = data
+        self.config = config
 
     def dft(self):
-        """Return cached (frequency_khz, amplitude_v), using config['fft'].
+        """Return (frequency_khz, normalized_complex_spectrum) on every call.
 
-        FFT length overrides padding_factor when supplied. Padding refines bin
-        spacing without improving physical resolution. A null cutoff retains
-        the full spectrum. Windowing/detrending never modify the raw input.
+        np.abs(spectrum) gives one-sided peak amplitude in volts; phase is kept.
+        No previous result is reused. Raw time and voltage arrays are unchanged.
         """
-        if self.dft_freq is not None:
-            return self.dft_freq, self.dft_mag
+        settings = self.config["fft"]
+        time_s = self.data.time_s
+        voltage_v = self.data.voltage_v
+        n = voltage_v.size
+        if time_s.ndim != 1 or voltage_v.ndim != 1 or time_s.size != n or n < 2:
+            raise ValueError("Time and voltage must be matching 1D arrays with at least two samples")
+        if not np.isfinite(time_s).all() or not np.isfinite(voltage_v).all():
+            raise ValueError("Time and voltage must contain finite values")
 
-        fft = self._config["fft"]
-        n = self.y.size
-        n_fft = fft.get("fft_length")
-        if n_fft is None:
-            padding = self.padding_factor
-            if isinstance(padding, bool) or not isinstance(padding, Integral) or padding < 1:
-                raise ValueError("fft.padding_factor must be a positive integer")
-            n_fft = int(padding) * n
-        if isinstance(n_fft, bool) or not isinstance(n_fft, Integral) or n_fft < n:
-            raise ValueError("fft.fft_length must be an integer at least as large as the capture")
-        n_fft = int(n_fft)
+        # 1. Find the sample interval and check that samples are evenly spaced.
+        intervals = np.diff(time_s)
+        dt = intervals.mean()
 
-        cutoff = self.cutoff_khz
-        if cutoff is not None and (isinstance(cutoff, bool) or not isinstance(cutoff, Real)
-                                   or not np.isfinite(cutoff) or cutoff < 0):
-            raise ValueError("fft.cutoff_khz must be finite and nonnegative, or None")
+        if np.any(intervals <= 0) or not np.allclose(
+            intervals, dt, rtol=0.001, atol=0):
+            raise ValueError("FFT requires increasing, evenly spaced timestamps")
 
-        # Prepare a local analysis signal so the stored voltage stays unchanged.
-        mode = fft.get("detrend", "constant")
-        if mode == "none":
-            signal = self.y
-        elif mode == "constant":
-            signal = self.y - self.y.mean()
-        elif mode == "linear":
-            signal = detrend_signal(self.y, type="linear")
-        else:
-            raise ValueError("fft.detrend must be 'none', 'constant', or 'linear'")
+        # 2. Remove the DC offset and apply the window.
+        signal = voltage_v - voltage_v.mean()
+        window = get_window(settings.get("window"), n)
 
-        name = fft.get("window", "blackmanharris")
-        parameter = fft.get("window_parameter")
-        specification = name if parameter is None else (name, parameter)
-        window = get_window(specification, n, fftbins=not fft.get("window_symmetric", True))
-        gain = window.sum()
-        if not np.isfinite(window).all() or not np.isfinite(gain) or gain == 0:
-            raise ValueError("FFT window must be finite and have nonzero gain")
-
+        # 3. Calculate the complex FFT. Padding only refines the displayed bins.
+        padding = settings.get("padding_factor", 1)
+        n_fft = padding * n
         spectrum = np.fft.rfft(signal * window, n=n_fft)
-        # Recover peak amplitude; DC and even-length Nyquist are not doubled.
-        amplitude = 2 * np.abs(spectrum) / gain
-        amplitude[0] /= 2
-        if n_fft % 2 == 0:
-            amplitude[-1] /= 2
-        frequencies = np.fft.rfftfreq(n_fft, d=self.dt_seconds) / 1e3
-        keep = np.ones(frequencies.size, dtype=bool) if cutoff is None else frequencies <= cutoff
+        frequency_khz = np.fft.rfftfreq(n_fft, d=dt) / 1000
 
-        # Publish complete results only after all validation/calculation succeeds.
-        self.dft_freq, self.dft_mag = frequencies[keep], amplitude[keep]
-        return self.dft_freq, self.dft_mag
+        # 4. Normalize while keeping phase; do not double DC or Nyquist.
+        spectrum = 2 * spectrum / window.sum()
+        spectrum[0] /= 2
+        if n_fft % 2 == 0:
+            spectrum[-1] /= 2
+
+        # 5. Select the requested frequency range.
+        cutoff = settings.get("cutoff_khz")
+        if cutoff is not None:
+
+            keep = frequency_khz <= cutoff
+            frequency_khz = frequency_khz[keep]
+            spectrum = spectrum[keep]
+
+        self.data.frequency_khz = frequency_khz
+        self.data.spectrum = spectrum
+        return frequency_khz, spectrum
+
+
+    def average_time_domain(self, captures):
+        """A: average capture voltages; call dft() on the result next."""
+
+        voltage_matrix = np.stack([
+            capture.voltage_v for capture in captures.values()
+        ])
+        return voltage_matrix.mean(axis=0)
+
+    def average_complex_spectra(self, captures):
+        """B: average normalized complex FFTs, then take the magnitude."""
+
+        spectra_matrix = np.stack([
+            capture.spectrum for capture in captures.values()
+        ])
+
+        spectrum_mean = spectra_matrix.mean(axis=0)
+        amplitude_mean = np.abs(spectrum_mean)
+        return spectrum_mean, amplitude_mean
+
+    def average_amplitude_spectra(self, captures):
+        """C: take each spectrum's magnitude, then average."""
+        spectra_matrix = np.stack([
+            capture.spectrum for capture in captures.values()
+        ])
+        return np.abs(spectra_matrix).mean(axis=0)
+
+    def average_power_spectra(self, captures):
+        """D: average squared amplitudes (V²) and return RMS amplitude (V)."""
+        spectra_matrix = np.stack([
+            capture.spectrum for capture in captures.values()
+        ])
+        power_mean = (np.abs(spectra_matrix) ** 2).mean(axis=0)
+        amplitude_rms = np.sqrt(power_mean)
+        return power_mean, amplitude_rms

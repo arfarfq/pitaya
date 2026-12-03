@@ -4,6 +4,7 @@ from pathlib import Path
 
 FILE_PATH = "../data/k_20ms_avg128_26.5degC.csv"
 
+
 def main():
     waveform_path = Path(FILE_PATH)
     if not waveform_path.is_file():

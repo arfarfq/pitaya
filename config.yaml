@@ -47,16 +47,18 @@ plot:
   linewidth: 0.7
   grid_alpha: 0.3
 
-# Settings for DataProcessor(x, y, config); main.py currently
-# performs acquisition, saving and plotting without FFT or mass calibration.
+# Settings for DataProcessor(capture, config). main.py currently reads saved
+# capture CSVs from output.directory and compares the four averaging methods.
 fft:
   padding_factor: 8
-  cutoff_khz: 500
+  cutoff_khz: null # retain all bins, including the 525 kHz fifth harmonic
   window: blackmanharris
-  window_parameter: null # e.g. beta for a Kaiser window
-  window_symmetric: true
-  detrend: constant # constant, linear, or none
-  fft_length: null # optional explicit FFT length, otherwise padding_factor * N
+
+averaging:
+  N: null # number of captures to average (None means all)
+  method: complex # 'complex', 'amplitude', or 'power'
+  normalize: true # normalize each capture's spectrum before averaging
+  rms: false # compute the RMS of the amplitude spectra instead of the mean
 
 decay:
   expected_frequency_hz: 100000

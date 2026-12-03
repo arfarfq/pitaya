@@ -4,6 +4,23 @@ Reviewed: 3 December 2026.
 
 Source: [Protocolo Red Pitaya.pdf](Protocolo%20Red%20Pitaya.pdf), all 11 pages. Section and page references below refer to that document.
 
+## Update after implementing saved-capture averaging
+
+`DataProcessor.dft()` returns frequency and a normalized complex spectrum and
+updates the processor's `Capture` container. The class now implements A–D
+using dictionaries of these containers. The averaging methods currently stack arrays directly without alignment validation.
+`main.py` loads saved `capture_*.csv` files, computes each FFT, runs all four
+methods, verifies complex A/B agreement and plots the comparison. No hardware
+acquisition runs in this offline entry point. The notebook remains a step-by-step
+reference, and `averaging.N: 4` selects the first four saved captures.
+`DataProcessor(capture, config)` now operates directly on that capture, without
+separate x/y arrays. Amplitudes are derived from the stored complex spectrum.
+
+The initial findings below are retained as a review snapshot. New acquisition
+loops, controlled noise/SNR studies, measurement tables, timing reports, complete
+experiment storage and Phase II remain outstanding. Saved CSVs do not establish
+matching experimental settings, trigger alignment or independent added noise.
+
 ## Overall finding
 
 The current pipeline implements the foundation of Phase I: generate one decaying triangular transient, optionally add noise, upload it, acquire a synchronized record, save a CSV, and display a time plot. A single-record FFT is implemented separately.

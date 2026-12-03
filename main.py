@@ -1,37 +1,112 @@
-"""Run a configured transient experiment, then optionally save and plot it."""
+"""Compare four averaging methods using saved capture CSVs in outputs/."""
 
-from datetime import datetime
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
 
 from src.config import CONFIG_PATH, DEFAULTS
-from src.transient import RecordTransient
-from src.data_processor import DataProcessor
+from pathlib import Path
 
-def main(config=None):
-    # Use the YAML settings unless a caller supplies a configuration explicitly.
-    config = DEFAULTS if config is None else config
-
-    experiment = RecordTransient(config)
-    time_s, voltage_v = experiment.run()
-
-    processor = DataProcessor(time_s, voltage_v, config)
+from src.data_processor import Capture, DataProcessor
 
 
-    dummy = config["mode"]["dummy"]
-    label = "Generated waveform (dummy)" if dummy else "Hardware capture"
-    print(f"{label}: {voltage_v.size:,} samples (seconds, volts).")
+def plot_results(results):
+    """Show the same time/spectrum comparison as average.ipynb."""
+    first = next(iter(results["captures"].values()))
+    average = results["average_capture"]
+    frequency = average.frequency_khz
+    fig, axes = plt.subplots(3, 2, figsize=(13, 11))
 
-    if config["output"]["save_data"]:
-        # A timestamped name keeps each capture in its own CSV file.
-        prefix = "generated" if dummy else "capture"
-        filename = f"{prefix}_{datetime.now():%Y%m%d_%H%M%S_%f}.csv"
-        output_dir = CONFIG_PATH.parent / config["output"]["directory"]
-        path = experiment.save_signal(time_s, voltage_v, output_dir / filename)
-        print(f"Saved data to {path}")
+    axes[0, 0].plot(first.time_s, first.voltage_v, alpha=0.5, label="Single capture")
+    axes[0, 0].plot(average.time_s, average.voltage_v, label="Average")
+    axes[0, 0].set(title="Time-domain signals", xlabel="Time (s)", ylabel="Voltage (V)")
+    axes[0, 0].legend()
 
+    axes[0, 1].plot(frequency, np.abs(first.spectrum))
+    axes[0, 1].set(title="Single-capture spectrum", ylabel="Amplitude (V)")
+
+    axes[1, 0].plot(frequency, np.abs(average.spectrum), label="A: FFT of time average")
+    axes[1, 0].plot(frequency, results["amplitude_complex_v"], "--", label="B: Complex FFT average")
+    axes[1, 0].set(title="Coherent averaging: A and B", ylabel="Amplitude (V)")
+    axes[1, 0].legend()
+
+    axes[1, 1].plot(frequency, results["mean_amplitude_v"])
+    axes[1, 1].set(title="C: Amplitude-spectrum average", ylabel="Amplitude (V)")
+
+    axes[2, 0].plot(frequency, results["power_mean_v2"])
+    axes[2, 0].set(title="D: Power-spectrum average", ylabel="Squared amplitude (V²)")
+
+    axes[2, 1].plot(frequency, results["amplitude_rms_v"])
+    axes[2, 1].set(title="D: RMS spectral amplitude", ylabel="Amplitude (V)")
+
+    for ax in [axes[0, 1], axes[1, 0], axes[1, 1], axes[2, 0], axes[2, 1]]:
+        ax.set_xlabel("Frequency (kHz)")
+        ax.set_xlim(0, frequency[-1])
+    for ax in axes.flat:
+        ax.grid(alpha=0.3)
+
+    fig.suptitle(f"Four averaging methods: N = {len(results['captures'])}")
+    fig.tight_layout()
+    plt.show()
+    return fig
+
+
+def main(config=DEFAULTS):
+    """Load N saved captures (None means all), process, compare and optionally plot.
+
+    Select captures from matching experiment settings and aligned triggers.
+    No waveform generation, acquisition or hardware connection runs here.
+    """
+    config = config.copy()
+    N = config["averaging"]["N"]
+
+
+    output_dir =Path(config["output"]["directory"])
+    paths = sorted(output_dir.glob("capture_*.csv"))
+
+    if not paths:
+        raise ValueError(f"No capture_*.csv files found in {output_dir}")
+    if N is not None:
+        paths = paths[:N]
+
+    # Each Capture owns its arrays; the processor fills in its FFT results.
+    captures = {}
+    for i, path in enumerate(paths):
+        df = pd.read_csv(path)
+        capture = Capture(df["time_s"].to_numpy(), df["voltage_v"].to_numpy())
+        processor = DataProcessor(capture, config)
+        processor.dft()
+        captures[i] = capture
+
+    # A: average the voltages and calculate the FFT of that average.
+    voltage_mean = processor.average_time_domain(captures)
+    average_capture = Capture(captures[0].time_s, voltage_mean)
+    average_processor = DataProcessor(average_capture, config)
+    average_processor.dft()
+
+    # B, C and D: average the individual normalized spectra in different ways.
+    mean_spectrum_complex, mean_amplitude_complex_v = processor.average_complex_spectra(captures)
+    mean_amplitude_v = processor.average_amplitude_spectra(captures)
+    mean_power_v2, amplitude_rms_v = processor.average_power_spectra(captures)
+
+    np.testing.assert_allclose(average_capture.spectrum, mean_spectrum_complex, rtol=1e-10, atol=1e-12)
+    complex_error = np.max(np.abs(average_capture.spectrum - mean_spectrum_complex))
+    print(f"Processed {len(captures)} captures, each with {len(captures[0].time_s):,} samples.")
+    print(f"A and B agree. Maximum complex FFT difference: {complex_error:.3g}")
+
+    results = {
+        "captures": captures,
+        "average_capture": average_capture,
+        "spectrum_complex": mean_spectrum_complex,
+        "amplitude_complex_v": mean_amplitude_complex_v,
+        "mean_amplitude_v": mean_amplitude_v,
+        "power_mean_v2": mean_power_v2,
+        "amplitude_rms_v": amplitude_rms_v,
+        "complex_error": complex_error,
+    }
     if config["plot"]["enabled"]:
-        # Save first: the plot window can block until the user closes it.
-        experiment.plot_signal(time_s, voltage_v)
-
+        plot_results(results)
+    return results
 
 
 if __name__ == "__main__":

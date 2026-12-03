@@ -5,167 +5,129 @@ from unittest.mock import patch
 import numpy as np
 
 from src.config import DEFAULTS
-from src.data_processor import DataProcessor
-from src.transient import RecordTransient
+from src.data_processor import Capture, DataProcessor
 
 
 class DataProcessorTests(unittest.TestCase):
     def setUp(self):
         self.config = deepcopy(DEFAULTS)
-        self.config["fft"].update(padding_factor=1, cutoff_khz=None, window="boxcar",
-                                  detrend="constant", fft_length=None)
+        self.config["fft"].update(window="boxcar", padding_factor=1, cutoff_khz=None)
         self.x = np.arange(128) * 1e-6
         self.y = 0.4 + 0.3 * np.sin(2 * np.pi * 125000 * self.x)
 
-    def test_config_controls_fft_and_input_arrays_are_preserved(self):
-        self.config["fft"].update(padding_factor=3, detrend="none", fft_length=256)
-        processor = DataProcessor(self.x, self.y, self.config)
-        self.config["fft"]["padding_factor"] = 16
-        self.y[:] = 9
-        frequencies, amplitude = processor.dft()
-        self.assertEqual(len(frequencies), 129)
-        self.assertEqual(processor.padding_factor, 3)
-        self.assertIsNone(processor.cutoff_khz)
-        self.assertEqual(processor.config["fft"]["padding_factor"], 3)
-        self.assertAlmostEqual(amplitude[0], 0.4)
-        index = np.argmin(abs(frequencies - 125))
-        self.assertAlmostEqual(amplitude[index], 0.3)
-        self.assertIs(processor.dft()[1], amplitude)
-        self.assertFalse(processor.x.flags.writeable)
-        self.assertFalse(processor.y.flags.writeable)
+    def test_frequency_amplitude_dc_removal_and_raw_data(self):
+        processor = DataProcessor(Capture(self.x - 0.001, self.y), self.config)
+        frequency, spectrum = processor.dft()
+        amplitude = np.abs(spectrum)
+        self.assertAlmostEqual(frequency[np.argmax(amplitude)], 125)
+        self.assertAlmostEqual(amplitude.max(), 0.3)
+        self.assertAlmostEqual(amplitude[0], 0)
+        np.testing.assert_array_equal(processor.data.time_s, self.x - 0.001)
+        np.testing.assert_array_equal(processor.data.voltage_v, self.y)
 
-    def test_instances_use_their_own_frequency_cutoff(self):
-        first = DataProcessor(self.x, self.y, self.config)
-        self.config["fft"]["cutoff_khz"] = 100
-        second = DataProcessor(self.x, self.y, self.config)
-        self.assertEqual(first.dft()[0][-1], 500)
-        self.assertLessEqual(second.dft()[0][-1], 100)
+    def test_each_call_recalculates_using_current_data_and_settings(self):
+        processor = DataProcessor(Capture(self.x, self.y), self.config)
+        with patch("numpy.fft.rfft", wraps=np.fft.rfft) as transform:
+            first = processor.dft()[1]
+            processor.data.voltage_v *= 2
+            second = processor.dft()[1]
+        self.assertEqual(transform.call_count, 2)
+        np.testing.assert_allclose(second, 2 * first)
+        processor.config["fft"]["cutoff_khz"] = 100
+        self.assertLessEqual(processor.dft()[0][-1], 100)
 
-    def test_input_from_dummy_transient_is_in_seconds_and_volts(self):
-        self.config["mode"]["dummy"] = True
-        self.config["noise"]["enabled"] = False
-        experiment = RecordTransient(self.config)
-        with patch("socket.create_connection", side_effect=AssertionError("Unexpected network")):
-            times, volts = experiment.run()
-            processor = DataProcessor(times, volts, experiment.config)
-        np.testing.assert_array_equal(processor.x, times)
-        np.testing.assert_array_equal(processor.y, volts)
-        self.assertAlmostEqual(processor.dt_seconds, experiment.duration_s / 16384)
-        self.assertIsNone(processor.dft_freq)
+    def test_complex_fft_preserves_phase_and_matches_selected_bins(self):
+        phase = 0.7
+        y = 0.3 * np.cos(2 * np.pi * 125000 * self.x + phase)
+        processor = DataProcessor(Capture(self.x, y), self.config)
+        frequency, spectrum = processor.dft()
+        amplitude = np.abs(spectrum)
+        index = np.argmax(amplitude)
+        self.assertAlmostEqual(np.angle(spectrum[index]), phase)
+        self.config["fft"]["cutoff_khz"] = 200
+        frequency, spectrum = processor.dft()
+        self.assertEqual(frequency.size, spectrum.size)
 
-    def test_input_from_mocked_hardware_retains_pretrigger_time_and_amplitude(self):
-        self.config["mode"]["dummy"] = False
-        self.config["waveform"].update(duration_s=8e-6, min_duration_s=1e-6)
-        self.config["acquisition"].update(adc_rate_hz=64_000_000, decimation=64,
-                                          pre_trigger_s=4e-6, post_trigger_s=4e-6)
-        samples = 0.3 * np.sin(2 * np.pi * 125000 * np.arange(16) * 1e-6)
-        data = "{" + ",".join(map(str, samples)) + "}"
-        with patch("socket.create_connection") as connect, patch("src.transient.time.sleep"):
-            replies = connect.return_value.__enter__.return_value.makefile.return_value.__enter__.return_value
-            replies.readline.side_effect = [r.encode() for r in
-                ["16777216\n", "4096\n", "WAIT\n", "1\n", "31\n", data + "\n"]]
-            times, volts = RecordTransient(self.config).run()
-        processor = DataProcessor(times, volts, self.config)
-        np.testing.assert_allclose(processor.x, np.arange(-4, 12) * 1e-6)
-        self.assertAlmostEqual(processor.dt_seconds, 1e-6)
-        frequencies, amplitudes = processor.dft()
-        index = np.argmax(amplitudes)
-        self.assertAlmostEqual(frequencies[index], 125)
-        self.assertAlmostEqual(amplitudes[index], 0.3)
-
-    def test_constructor_does_not_prepare_window_or_calculate_fft(self):
-        with patch("src.data_processor.get_window", side_effect=AssertionError("Window created too early")), \
-             patch("numpy.fft.rfft", side_effect=AssertionError("FFT called too early")):
-            processor = DataProcessor(self.x, self.y, self.config)
-            self.assertIsNone(processor.dft_freq)
-            self.assertIsNone(processor.dft_mag)
-
-    def test_config_property_cannot_change_cached_processing_settings(self):
-        processor = DataProcessor(self.x, self.y, self.config)
-        processor.config["fft"]["detrend"] = "none"
-        processor.config["fft"]["padding_factor"] = 16
-        processor.dft()
-        self.assertEqual(processor.padding_factor, 1)
-        self.assertAlmostEqual(processor.dft_mag[0], 0, delta=1e-14)
-        self.assertEqual(len(processor.dft_freq), 65)
-
-    def test_invalid_input_arrays_are_rejected(self):
-        for x, y in (([], []), ([0], [1]), ([0, 1], [1]), ([[0, 1]], [[1, 2]]),
-                     ([0, float("nan")], [1, 2]), ([0, 1], [1, float("inf")]),
-                     ([0, 0], [1, 2]), ([1, 0], [1, 2])):
-            with self.subTest(x=x, y=y), self.assertRaises(ValueError):
-                DataProcessor(x, y, self.config)
-
-    def test_input_copy_and_mean_interval_preserve_original_timestamps(self):
-        x = np.array([-1e-6, 0, 1.1e-6])
-        y = np.array([0.1, 0.2, 0.3])
-        processor = DataProcessor(x, y, self.config)
-        x[:] = 9
-        y[:] = 9
-        np.testing.assert_array_equal(processor.x, [-1e-6, 0, 1.1e-6])
-        np.testing.assert_array_equal(processor.y, [0.1, 0.2, 0.3])
-        self.assertAlmostEqual(processor.dt_seconds, 1.05e-6)
-
-    def test_fft_settings_are_validated_only_when_fft_is_requested(self):
-        for key, value in (("padding_factor", 0), ("padding_factor", 1.5),
-                           ("padding_factor", True), ("fft_length", 127),
-                           ("fft_length", 0), ("fft_length", 129.5),
-                           ("cutoff_khz", -1), ("cutoff_khz", float("inf")),
-                           ("detrend", "invalid")):
-            config = deepcopy(self.config)
-            config["fft"][key] = value
-            with self.subTest(key=key, value=value):
-                processor = DataProcessor(self.x, self.y, config)
-                self.assertIsNone(processor.dft_freq)
-                with self.assertRaises(ValueError):
-                    processor.dft()
-                self.assertIsNone(processor.dft_freq)
-                self.assertIsNone(processor.dft_mag)
-
-    def test_dft_reuses_transform_and_window(self):
-        from scipy.signal.windows import get_window
-        original_rfft = np.fft.rfft
-        with patch("src.data_processor.get_window", wraps=get_window) as window, \
-             patch("numpy.fft.rfft", wraps=original_rfft) as transform:
-            processor = DataProcessor(self.x, self.y, self.config)
-            first = processor.dft()
-            second = processor.dft()
-        window.assert_called_once()
-        transform.assert_called_once()
-        self.assertIs(first[0], second[0])
-        self.assertIs(first[1], second[1])
-
-    def test_dc_and_nyquist_amplitudes_are_not_doubled(self):
-        self.config["fft"]["detrend"] = "none"
+    def test_dc_and_even_fft_nyquist_are_not_doubled(self):
         y = 0.4 + 0.2 * (-1.0) ** np.arange(128)
-        frequencies, amplitudes = DataProcessor(self.x, y, self.config).dft()
-        self.assertEqual(frequencies[-1], 500)
-        self.assertAlmostEqual(amplitudes[0], 0.4)
-        self.assertAlmostEqual(amplitudes[-1], 0.2)
-
-    def test_linear_detrending_and_window_parameters(self):
-        self.config["fft"].update(detrend="linear", window="kaiser", window_parameter=8.6,
-                                  window_symmetric=False)
-        processor = DataProcessor(self.x, 0.2 + 50 * self.x, self.config)
-        self.assertLess(processor.dft()[1].max(), 1e-14)
-
-    def test_frequency_axis_uses_capture_timestamps(self):
-        processor = DataProcessor(self.x * 2, self.y, self.config)
-        frequencies, amplitude = processor.dft()
-        self.assertAlmostEqual(frequencies[np.argmax(amplitude)], 62.5)
-
-    def test_odd_length_highest_bin_is_not_treated_as_nyquist(self):
-        self.config["fft"].update(detrend="none", fft_length=129)
-        x = np.arange(129) * 1e-6
-        y = 0.4 + 0.2 * np.sin(2 * np.pi * 64 * np.arange(129) / 129)
-        _, amplitude = DataProcessor(x, y, self.config).dft()
-        self.assertAlmostEqual(amplitude[0], 0.4)
+        _, spectrum = DataProcessor(Capture(self.x, y), self.config).dft()
+        amplitude = np.abs(spectrum)
+        self.assertAlmostEqual(amplitude[0], 0)
         self.assertAlmostEqual(amplitude[-1], 0.2)
 
-    def test_zero_gain_window_fails_without_caching_results(self):
+    def test_odd_fft_highest_bin_is_doubled(self):
+        x = np.arange(129) * 1e-6
+        y = 0.2 * np.cos(2 * np.pi * 64 * np.arange(129) / 129)
+        _, spectrum = DataProcessor(Capture(x, y), self.config).dft()
+        amplitude = np.abs(spectrum)
+        self.assertAlmostEqual(amplitude[-1], 0.2)
+
+    def test_padding_and_window_gain_preserve_sinusoidal_amplitude(self):
+        self.config["fft"].update(window="hann", padding_factor=8)
+        frequency, spectrum = DataProcessor(Capture(self.x, self.y), self.config).dft()
+        amplitude = np.abs(spectrum)
+        self.assertEqual(frequency.size, 513)
+        self.assertAlmostEqual(amplitude[np.argmin(abs(frequency - 125))], 0.3)
+
+    def test_bad_data_and_irregular_timestamps_are_rejected(self):
+        for x, y in (([], []), ([0], [1]), ([0, 1], [1]),
+                     ([0, 0], [1, 2]), ([1, 0], [1, 2]),
+                     ([0, 1, 3], [1, 2, 3]), ([0, np.nan], [1, 2]),
+                     ([0, 1], [1, np.inf])):
+            with self.subTest(x=x, y=y), self.assertRaises(ValueError):
+                DataProcessor(Capture(x, y), self.config).dft()
+
+    def test_default_cutoff_retains_fifth_harmonic(self):
+        x = np.arange(2000) / 2e6
+        y = 0.2 * np.cos(2 * np.pi * 525000 * x)
+        self.config["fft"].update(padding_factor=2,
+                                  cutoff_khz=DEFAULTS["fft"]["cutoff_khz"])
+        frequency, spectrum = DataProcessor(Capture(x, y), self.config).dft()
+        amplitude = np.abs(spectrum)
+        self.assertAlmostEqual(frequency[np.argmax(amplitude)], 525)
+        self.assertAlmostEqual(amplitude.max(), 0.2)
+
+    def test_normalized_complex_dc_and_nyquist_with_window(self):
         self.config["fft"]["window"] = "hann"
-        processor = DataProcessor([0, 1e-6], [0.1, -0.1], self.config)
-        with self.assertRaisesRegex(ValueError, "nonzero gain"):
+        x = np.arange(4) * 1e-6
+        _, spectrum = DataProcessor(Capture(x, [1, -1, 0, 0]), self.config).dft()
+        self.assertAlmostEqual(spectrum[0], -0.25)
+        self.assertAlmostEqual(spectrum[-1], 0.25)
+        self.assertAlmostEqual(abs(spectrum[1]), 0.5)
+
+    def test_normalized_complex_spectra_average_coherently(self):
+        self.config["fft"].update(window="hann", padding_factor=8)
+        rng = np.random.default_rng(42)
+        records = [self.y + rng.normal(0, 0.1, self.y.size) for _ in range(4)]
+        spectra = [DataProcessor(Capture(self.x, y), self.config).dft()[1] for y in records]
+        _, spectrum_time = DataProcessor(Capture(self.x, np.mean(records, axis=0)), self.config).dft()
+        np.testing.assert_allclose(spectrum_time, np.mean(spectra, axis=0), atol=1e-12)
+
+    def test_dataclass_stores_the_latest_fft_without_reusing_it(self):
+        capture = Capture(self.x, self.y)
+        processor = DataProcessor(capture, self.config)
+        self.assertIs(processor.data, capture)
+        self.assertIsNone(processor.data.spectrum)
+        frequency, spectrum = processor.dft()
+        self.assertIs(processor.data.frequency_khz, frequency)
+        self.assertIs(processor.data.spectrum, spectrum)
+        capture.voltage_v = capture.voltage_v * 2
+        processor.dft()
+        np.testing.assert_allclose(capture.spectrum, 2 * spectrum)
+
+    def test_averaging_dataclass_captures_with_opposite_phases(self):
+        captures = {}
+        for i, voltage in enumerate((self.y, -self.y)):
+            processor = DataProcessor(Capture(self.x, voltage), self.config)
             processor.dft()
-        self.assertIsNone(processor.dft_freq)
-        self.assertIsNone(processor.dft_mag)
+            captures[i] = processor.data
+        averaged = processor.average_time_domain(captures)
+        _, spectrum_a = DataProcessor(Capture(self.x, averaged), self.config).dft()
+        spectrum_b, amplitude_b = processor.average_complex_spectra(captures)
+        amplitude_c = processor.average_amplitude_spectra(captures)
+        power_d, rms_d = processor.average_power_spectra(captures)
+        np.testing.assert_allclose(spectrum_a, spectrum_b, atol=1e-12)
+        self.assertAlmostEqual(amplitude_b[16], 0)
+        self.assertAlmostEqual(amplitude_c[16], 0.3)
+        self.assertAlmostEqual(power_d[16], 0.09)
+        self.assertAlmostEqual(rms_d[16], 0.3)
