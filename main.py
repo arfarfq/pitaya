@@ -1,4 +1,6 @@
-"""Compare four averaging methods using saved capture CSVs in outputs/."""
+"""Compare four averaging methods using recorded or saved captures."""
+
+from platform import processor
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -68,41 +70,64 @@ def plot_results(results):
     return fig
 
 @timer
-def fft_agg(paths, config):
-    captures = {}
+def fft_agg(captures, config):
 
-    for i, path in enumerate(paths):
-            df = pd.read_csv(path)
-            capture = Capture(df["time_s"].to_numpy(), df["voltage_v"].to_numpy())
+    for capture in captures.values():
             processor = DataProcessor(capture, config)
             processor.dft()
-            captures[i] = capture
 
-    return captures, processor
+    return processor
 
 @timer
 def main(config=DEFAULTS):
-    """Load N saved captures (None means all), process, compare and optionally plot.
+    """Record or load N captures, process, compare and optionally plot.
 
     Select captures from matching experiment settings and aligned triggers.
-    No waveform generation, acquisition or hardware connection runs here.
+    Recording uses hardware unless mode.dummy is enabled.
     """
     config = config.copy()
     N = config["averaging"]["N"]
 
-    experiment = RecordTransient(config=config)
-    #experiment.run()
+    record_signal = config["mode"]["record"]
+    if (N is not None and (isinstance(N, bool) or not isinstance(N, int) or N <= 0)) or (record_signal and N is None):
+        raise ValueError("N must be a positive integer (or None when reading files)")
+    output_dir = Path(config["output"]["directory"])
+    captures = {}
 
-    output_dir =Path(config["output"]["directory"])
-    paths = sorted(output_dir.glob("capture_*.csv"))
+    if record_signal:
+        experiment = RecordTransient(config=config)
+        save_index = 1
+        for run in range(N):
+            time_s, voltage_v = experiment.run()
+            captures[run] = Capture(time_s, voltage_v)
+            if config["output"]["save_data"]:
+                path = output_dir / f"capture_{save_index}.csv"
+                while path.exists():
+                    save_index += 1
+                    path = output_dir / f"capture_{save_index}.csv"
+                experiment.save_signal(time_s, voltage_v, path)
+                save_index += 1
 
-    if not paths:
-        raise ValueError(f"No capture_*.csv files found in {output_dir}")
-    if N is not None:
-        paths = paths[:N]
+    else:
+        paths = sorted(output_dir.glob("capture_*.csv"))
+        if not paths:
+            raise ValueError(f"No capture_*.csv files found in {output_dir}")
+        if N is not None:
+            paths = paths[:N]
 
-    # Each Capture owns its arrays; the processor fills in its FFT results.
-    captures, processor = fft_agg(paths, config)
+        for i, path in enumerate(paths):
+                df = pd.read_csv(path)
+                captures[i] = Capture(df["time_s"].to_numpy(), df["voltage_v"].to_numpy())
+
+    reference_time = captures[0].time_s
+    for capture in captures.values():
+        if capture.time_s.shape != reference_time.shape or not np.allclose(
+            capture.time_s, reference_time, rtol=1e-9, atol=1e-12
+        ):
+            raise ValueError("Captures must have matching time grids before averaging")
+
+    processor = fft_agg(captures, config)
+
 
     # A: average the voltages and calculate the FFT of that average.
     voltage_mean = processor.average_time_domain(captures)

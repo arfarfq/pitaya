@@ -22,7 +22,7 @@ class ConfigTests(unittest.TestCase):
             namespace = runpy.run_path(str(CONFIG_PATH.parent / "main.py"))
         self.assertIs(namespace["DEFAULTS"], config)
         self.assertEqual(namespace["CONFIG_PATH"], CONFIG_PATH)
-        self.assertNotIn("RecordTransient", namespace)
+        self.assertIn("RecordTransient", namespace)
 
     def test_processor_loads_config_outside_repository(self):
         root = Path(__file__).resolve().parent.parent

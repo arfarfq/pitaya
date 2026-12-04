@@ -59,6 +59,60 @@ class SavedCaptureWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "No capture"):
             main.main(self.config)
 
+    def test_none_loads_all_files(self):
+        self.config["averaging"]["N"] = None
+        self.save_capture("capture_1.csv", self.voltage)
+        self.save_capture("capture_2.csv", self.voltage)
+        self.assertEqual(len(main.main(self.config)["captures"]), 2)
+
+    def test_rejects_mismatched_time_grids(self):
+        self.save_capture("capture_1.csv", self.voltage)
+        for time in (self.time + 1e-6, self.time * 2, self.time[:-1]):
+            self.save_capture("capture_2.csv", self.voltage[:len(time)], time)
+            with self.subTest(time=time), self.assertRaisesRegex(ValueError, "matching time grids"):
+                main.main(self.config)
+
+    def test_recording_requires_positive_integer_count_before_io(self):
+        self.config["record"]["enabled"] = True
+        for count in (None, 0, -1, 1.5, True):
+            self.config["averaging"]["N"] = count
+            with self.subTest(count=count), patch("main.RecordTransient") as experiment:
+                with self.assertRaisesRegex(ValueError, "positive integer"):
+                    main.main(self.config)
+                experiment.assert_not_called()
+
+    def test_recording_reuses_generator_and_saves_without_overwriting(self):
+        self.config["record"]["enabled"] = True
+        self.config["mode"]["dummy"] = True
+        self.config["averaging"]["N"] = 2
+        self.config["noise"].update(enabled=True, seed=42)
+        self.save_capture("capture_1.csv", self.voltage)
+        existing = (Path(self.directory.name) / "capture_1.csv").read_bytes()
+        with patch("socket.create_connection", side_effect=AssertionError("Unexpected hardware")):
+            results = main.main(self.config)
+        self.assertFalse(np.array_equal(results["captures"][0].voltage_v,
+                                       results["captures"][1].voltage_v))
+        self.assertEqual((Path(self.directory.name) / "capture_1.csv").read_bytes(), existing)
+        for index, capture in results["captures"].items():
+            saved = pd.read_csv(Path(self.directory.name) / f"capture_{index + 2}.csv")
+            np.testing.assert_allclose(saved["voltage_v"], capture.voltage_v)
+
+    def test_hardware_recording_processes_returned_captures_without_saving(self):
+        self.config["record"]["enabled"] = True
+        self.config["mode"]["dummy"] = False
+        self.config["output"]["save_data"] = False
+        self.config["averaging"]["N"] = 2
+        with (
+            patch.object(main.RecordTransient, "upload_signal") as upload,
+            patch.object(main.RecordTransient, "capture_signal",
+                         side_effect=[(self.time, self.voltage), (self.time, -self.voltage)]) as capture,
+        ):
+            results = main.main(self.config)
+        self.assertEqual(upload.call_count, 2)
+        self.assertEqual(capture.call_count, 2)
+        np.testing.assert_allclose(results["amplitude_complex_v"], 0, atol=1e-12)
+        self.assertEqual(list(Path(self.directory.name).iterdir()), [])
+
     def test_plot_contains_six_comparison_axes(self):
         self.save_capture("capture_1.csv", self.voltage)
         self.config["plot"]["enabled"] = True

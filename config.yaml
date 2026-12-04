@@ -3,6 +3,7 @@
 # Relative output paths are resolved against this file's directory.
 mode:
   dummy: false # true prepares locally without upload or acquisition
+  record: true # true runs the acquisition and saves CSVs to output.directory
 
 connection:
   host: rp-f0f7aa.local
@@ -22,7 +23,7 @@ waveform:
   samples: 16384 # fixed length of the standard hardware waveform buffer
 
 noise:
-  enabled: false
+  enabled: true
   snr_db: 20.0
   seed: null # integer for a reproducible sequence between program launches
   headroom_sigma: 6.0 # how many noise standard deviations to reserve as extra space before scaling the waveform into the DAC’s [-1, 1] range.
@@ -39,10 +40,10 @@ acquisition:
 
 output:
   save_data: true
-  directory: outputs
+  directory: outputs/noise
 
 plot:
-  enabled: true
+  enabled: false
   figsize: [10, 4]
   linewidth: 0.7
   grid_alpha: 0.3
@@ -55,7 +56,7 @@ fft:
   window: blackmanharris
 
 averaging:
-  N: null # number of captures to average (None means all)
+  N: 128 # number of captures to average (None means all)
   method: complex # 'complex', 'amplitude', or 'power'
   normalize: true # normalize each capture's spectrum before averaging
   rms: false # compute the RMS of the amplitude spectra instead of the mean
