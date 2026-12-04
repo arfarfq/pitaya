@@ -8,6 +8,23 @@ from src.config import CONFIG_PATH, DEFAULTS
 from pathlib import Path
 
 from src.data_processor import Capture, DataProcessor
+from src.transient import RecordTransient
+import time
+from functools import wraps
+
+def timer(func):
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        start = time.perf_counter()
+        try:
+            return func(*args, **kwargs)
+        finally:
+            elapsed = time.perf_counter() - start
+            print(f"{func.__name__} took {elapsed:.4f} seconds")
+    
+    return wrapper
+
+
 
 
 def plot_results(results):
@@ -50,7 +67,20 @@ def plot_results(results):
     plt.show()
     return fig
 
+@timer
+def fft_agg(paths, config):
+    captures = {}
 
+    for i, path in enumerate(paths):
+            df = pd.read_csv(path)
+            capture = Capture(df["time_s"].to_numpy(), df["voltage_v"].to_numpy())
+            processor = DataProcessor(capture, config)
+            processor.dft()
+            captures[i] = capture
+
+    return captures, processor
+
+@timer
 def main(config=DEFAULTS):
     """Load N saved captures (None means all), process, compare and optionally plot.
 
@@ -60,6 +90,8 @@ def main(config=DEFAULTS):
     config = config.copy()
     N = config["averaging"]["N"]
 
+    experiment = RecordTransient(config=config)
+    #experiment.run()
 
     output_dir =Path(config["output"]["directory"])
     paths = sorted(output_dir.glob("capture_*.csv"))
@@ -70,13 +102,7 @@ def main(config=DEFAULTS):
         paths = paths[:N]
 
     # Each Capture owns its arrays; the processor fills in its FFT results.
-    captures = {}
-    for i, path in enumerate(paths):
-        df = pd.read_csv(path)
-        capture = Capture(df["time_s"].to_numpy(), df["voltage_v"].to_numpy())
-        processor = DataProcessor(capture, config)
-        processor.dft()
-        captures[i] = capture
+    captures, processor = fft_agg(paths, config)
 
     # A: average the voltages and calculate the FFT of that average.
     voltage_mean = processor.average_time_domain(captures)
@@ -104,6 +130,7 @@ def main(config=DEFAULTS):
         "amplitude_rms_v": amplitude_rms_v,
         "complex_error": complex_error,
     }
+
     if config["plot"]["enabled"]:
         plot_results(results)
     return results

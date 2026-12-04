@@ -1,8 +1,13 @@
 """Single-record FFT and the four protocol averaging methods."""
 
+from curses import wrapper
+
 import numpy as np
 from scipy.signal.windows import get_window
 from dataclasses import dataclass
+import time
+from functools import wraps
+
 
 @dataclass
 class Capture:
@@ -22,6 +27,17 @@ class DataProcessor:
         """Process a Capture directly; all record arrays live in data."""
         self.data = data
         self.config = config
+
+    def timer(func):
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            start = time.perf_counter()
+            try:
+                return func(*args, **kwargs)
+            finally:
+                elapsed = time.perf_counter() - start
+                print(f"{func.__name__} took {elapsed:.4f} seconds")
+        return wrapper
 
     def dft(self):
         """Return (frequency_khz, normalized_complex_spectrum) on every call.
@@ -74,7 +90,7 @@ class DataProcessor:
         self.data.spectrum = spectrum
         return frequency_khz, spectrum
 
-
+    @timer
     def average_time_domain(self, captures):
         """A: average capture voltages; call dft() on the result next."""
 
@@ -83,6 +99,7 @@ class DataProcessor:
         ])
         return voltage_matrix.mean(axis=0)
 
+    @timer
     def average_complex_spectra(self, captures):
         """B: average normalized complex FFTs, then take the magnitude."""
 
@@ -94,6 +111,7 @@ class DataProcessor:
         amplitude_mean = np.abs(spectrum_mean)
         return spectrum_mean, amplitude_mean
 
+    @timer
     def average_amplitude_spectra(self, captures):
         """C: take each spectrum's magnitude, then average."""
         spectra_matrix = np.stack([
@@ -101,6 +119,7 @@ class DataProcessor:
         ])
         return np.abs(spectra_matrix).mean(axis=0)
 
+    @timer
     def average_power_spectra(self, captures):
         """D: average squared amplitudes (V²) and return RMS amplitude (V)."""
         spectra_matrix = np.stack([
