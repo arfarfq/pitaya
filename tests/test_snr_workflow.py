@@ -55,3 +55,26 @@ class AveragingSnrTests(unittest.TestCase):
             self.assertAlmostEqual(results["snr_db"][method], expected)
         self.assertGreater(results["snr_db"]["A"], results["snr_db"]["C"])
         self.assertGreater(results["snr_db"]["A"], results["snr_db"]["D"])
+
+    def test_timing_charges_individual_dfts_to_each_spectral_method(self):
+        import main as workflow
+        from src.data_processor import Capture, DataProcessor
+
+        config = deepcopy(DEFAULTS)
+        config["fft"].update(window="boxcar", padding_factor=1, cutoff_khz=None)
+        time = np.arange(400) / 1e6
+        rng = np.random.default_rng(42)
+        captures = {}
+        for i in range(2):
+            capture = Capture(time, np.sin(2 * np.pi * 105000 * time)
+                              + rng.normal(0, 0.1, time.size))
+            DataProcessor(capture, config=config).dft()
+            captures[i] = capture
+        with patch("main.time.perf_counter", side_effect=[0, 2, 10, 13, 20, 25, 30, 37, 40, 51]):
+            results = workflow.analyze_captures(captures, config, dft_times_s={0: 0.5, 1: 0.75})
+        self.assertEqual(results["timing_s"]["A"],
+                         {"dft_s": 3, "averaging_s": 2, "total_s": 5, "dft_count": 1})
+        for method, average in (("B", 5), ("C", 7), ("D", 11)):
+            self.assertEqual(results["timing_s"][method],
+                             {"dft_s": 1.25, "averaging_s": average,
+                              "total_s": 1.25 + average, "dft_count": 2})

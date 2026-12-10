@@ -110,3 +110,51 @@ records the protocol requirements and remaining work. `RecordTransient` remains
 available in `src/transient.py` for separate hardware work.
 
 For environment setup, see [pitaya-environment-guide.md](pitaya-environment-guide.md).
+
+## Plot SNR versus number of captures
+
+```sh
+uv run python snr_sweep.py
+```
+
+This reads the first 128 `capture_*.csv` files from `output.directory`, sorted
+numerically by filename, and compares cumulative subsets of **1, 4, 16, 64,
+and 128** captures. It always reads saved data, regardless of `mode` and
+`averaging.N`, and fails if fewer than 128 captures are available. Captures
+are loaded and their individual FFTs calculated once. Use files from one
+experiment with matching settings and aligned triggers.
+
+The plot contains SNR for A-D and improvement relative to N = 1, with the
+expected coherent trend `SNR(1) + 10*log10(N)`. A and B should overlap.
+All comparisons use the configured FFT settings and SNR bands; D uses RMS
+spectral amplitude. These cumulative points share captures and are not
+independent batches.
+
+The command saves `snr_vs_n.png`, `snr_vs_n.svg`, `snr_vs_n.csv`, and
+`snr_vs_n_metadata.json` under `output.directory/snr_sweep/`. The metadata
+records the ordered source files and effective analysis configuration.
+Existing sweep exports are replaced when rerun; source captures are unchanged.
+`plot.enabled` controls opening the figure; saving always occurs, independently
+of `output.save_data`, which controls capture recording only.
+
+The sweep also exports `timing_vs_n.csv`, `timing_vs_n.png`, and
+`timing_vs_n.svg` with a breakdown for every N and method:
+
+| Method | DFT processing time | Averaging time |
+| --- | --- | --- |
+| A | One DFT of the averaged waveform | Time-domain stacking and averaging |
+| B | Sum of all N individual DFT times | Complex-spectrum averaging and magnitude |
+| C | Sum of all N individual DFT times | Magnitude-spectrum averaging |
+| D | Sum of all N individual DFT times | Squared-amplitude averaging and RMS conversion |
+
+`total_s = dft_s + averaging_s`. `main()` returns these values in
+`results["timing_s"][method]` and individual DFT times in
+`results["capture_dft_times_s"]`. The SNR table also contains timing columns.
+DFT processing includes DC removal, windowing, FFT, normalization and cutoff.
+File reading, acquisition, SNR calculation, validation, printing and plotting
+are excluded from the method totals. Individual DFTs are measured once and
+reused, but their full cost is included in each B-D total to compare the cost
+of running each method independently. Do not sum B-D totals to estimate this
+program's elapsed runtime, because those totals share DFT work. Cumulative N
+values sum the timings of the corresponding first N captures. These are single
+measurements on the current machine and can vary with warm-up and system load.

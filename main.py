@@ -1,6 +1,6 @@
 """Compare four averaging methods using recorded or saved captures."""
 
-from platform import processor
+import re
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -23,7 +23,7 @@ def timer(func):
         finally:
             elapsed = time.perf_counter() - start
             print(f"{func.__name__} took {elapsed:.4f} seconds")
-    
+
     return wrapper
 
 def plot_results(results):
@@ -68,13 +68,105 @@ def plot_results(results):
 
 @timer
 def fft_agg(captures, config):
-    """Calculate and store each capture's FFT and spectral SNR."""
+    """Store FFT/SNR results and return per-capture DFT processing times in seconds."""
 
-    for capture in captures.values():
+    dft_times_s = {}
+    for key, capture in captures.items():
         processor = DataProcessor(capture, config=config)
+        start = time.perf_counter()
         processor.dft()
+        dft_times_s[key] = time.perf_counter() - start
         processor.snr_calc()
-            
+    return dft_times_s
+
+
+
+def saved_capture_paths(directory):
+    """Sort numbered capture files numerically (capture_2 before capture_10)."""
+    return sorted(Path(directory).glob("capture_*.csv"), key=lambda path: [
+        int(part) if part.isdigit() else part
+        for part in re.split(r"(\d+)", path.name)
+    ])
+
+
+def analyze_captures(captures, config, *, dft_times_s):
+    """Compare A-D, charging B-D for the shared individual-record DFT work.
+
+    DFT times include mean removal, windowing, FFT and normalization. Averaging
+    times include array stacking and the method's amplitude/power conversion.
+    File I/O, acquisition, SNR, validation, printing and plotting are excluded.
+    Totals describe each method run independently; B-D reuse the same DFTs here.
+    """
+    processor = DataProcessor(config=config)
+
+    # A: average the voltages and calculate the FFT of that average.
+    start = time.perf_counter()
+    voltage_mean = processor.average_time_domain(captures)
+    average_time_s = time.perf_counter() - start
+    average_capture = Capture(captures[0].time_s, voltage_mean)
+    average_processor = DataProcessor(average_capture, config=config)
+    start = time.perf_counter()
+    average_processor.dft()
+    average_dft_s = time.perf_counter() - start
+
+    # B, C and D: average the individual normalized spectra in different ways.
+    start = time.perf_counter()
+    mean_spectrum_complex, mean_amplitude_complex_v = processor.average_complex_spectra(captures)
+    complex_average_s = time.perf_counter() - start
+    start = time.perf_counter()
+    mean_amplitude_v = processor.average_amplitude_spectra(captures)
+    amplitude_average_s = time.perf_counter() - start
+    start = time.perf_counter()
+    mean_power_v2, amplitude_rms_v = processor.average_power_spectra(captures)
+    power_average_s = time.perf_counter() - start
+
+    individual_dft_s = sum(dft_times_s[key] for key in captures)
+    timing_s = {}
+    for method, dft_s, averaging_s, count in (
+        ("A", average_dft_s, average_time_s, 1),
+        ("B", individual_dft_s, complex_average_s, len(captures)),
+        ("C", individual_dft_s, amplitude_average_s, len(captures)),
+        ("D", individual_dft_s, power_average_s, len(captures)),
+    ):
+        timing_s[method] = {
+            "dft_s": dft_s, "averaging_s": averaging_s,
+            "total_s": dft_s + averaging_s, "dft_count": count,
+        }
+
+    frequency = average_capture.frequency_khz
+    snr_db = {
+        "A": average_processor.snr_calc(),
+        "B": processor.snr_calc(frequency_khz=frequency, spectrum=mean_spectrum_complex),
+        "C": processor.snr_calc(frequency_khz=frequency, spectrum=mean_amplitude_v),
+        # snr_calc expects amplitude; D's squared-amplitude output is in V².
+        "D": processor.snr_calc(frequency_khz=frequency, spectrum=amplitude_rms_v),
+    }
+
+    np.testing.assert_allclose(average_capture.spectrum, mean_spectrum_complex, rtol=1e-10, atol=1e-12)
+    complex_error = np.max(np.abs(average_capture.spectrum - mean_spectrum_complex))
+    print(f"Processed {len(captures)} captures, each with {len(captures[0].time_s):,} samples.")
+    print(f"A and B agree. Maximum complex FFT difference: {complex_error:.3g}")
+    for method, value in snr_db.items():
+        timing = timing_s[method]
+        print(f"Method {method} SNR: {value:.2f} dB; "
+              f"DFT ({timing['dft_count']}): {timing['dft_s']:.6f} s + "
+              f"averaging: {timing['averaging_s']:.6f} s = {timing['total_s']:.6f} s")
+
+    results = {
+        "captures": captures,
+        "average_capture": average_capture,
+        "spectrum_complex": mean_spectrum_complex,
+        "amplitude_complex_v": mean_amplitude_complex_v,
+        "mean_amplitude_v": mean_amplitude_v,
+        "power_mean_v2": mean_power_v2,
+        "amplitude_rms_v": amplitude_rms_v,
+        "complex_error": complex_error,
+        "snr_db": snr_db,
+        "timing_s": timing_s,
+        "capture_dft_times_s": {key: dft_times_s[key] for key in captures},
+    }
+
+    return results
 
 
 @timer
@@ -109,7 +201,7 @@ def main(config=DEFAULTS):
                 save_index += 1
 
     else:
-        paths = sorted(output_dir.glob("capture_*.csv"))
+        paths = saved_capture_paths(output_dir)
         if not paths:
             raise ValueError(f"No capture_*.csv files found in {output_dir}")
         if N is not None:
@@ -127,48 +219,9 @@ def main(config=DEFAULTS):
             raise ValueError("Captures must have matching time grids before averaging")
 
     # Performs FFT on all captures and stores the results in each Capture object.
-    fft_agg(captures, config) 
+    dft_times_s = fft_agg(captures, config)
 
-    processor = DataProcessor(config=config) 
-
-    # A: average the voltages and calculate the FFT of that average.
-    voltage_mean = processor.average_time_domain(captures)
-    average_capture = Capture(captures[0].time_s, voltage_mean)
-    average_processor = DataProcessor(average_capture, config=config)
-    average_processor.dft()
-
-    # B, C and D: average the individual normalized spectra in different ways.
-    mean_spectrum_complex, mean_amplitude_complex_v = processor.average_complex_spectra(captures)
-    mean_amplitude_v = processor.average_amplitude_spectra(captures)
-    mean_power_v2, amplitude_rms_v = processor.average_power_spectra(captures)
-
-    frequency = average_capture.frequency_khz
-    snr_db = {
-        "A": average_processor.snr_calc(),
-        "B": processor.snr_calc(frequency_khz=frequency, spectrum=mean_spectrum_complex),
-        "C": processor.snr_calc(frequency_khz=frequency, spectrum=mean_amplitude_v),
-        # snr_calc expects amplitude; D's squared-amplitude output is in V².
-        "D": processor.snr_calc(frequency_khz=frequency, spectrum=amplitude_rms_v),
-    }
-
-    np.testing.assert_allclose(average_capture.spectrum, mean_spectrum_complex, rtol=1e-10, atol=1e-12)
-    complex_error = np.max(np.abs(average_capture.spectrum - mean_spectrum_complex))
-    print(f"Processed {len(captures)} captures, each with {len(captures[0].time_s):,} samples.")
-    print(f"A and B agree. Maximum complex FFT difference: {complex_error:.3g}")
-    for method, value in snr_db.items():
-        print(f"Method {method} SNR: {value:.2f} dB")
-
-    results = {
-        "captures": captures,
-        "average_capture": average_capture,
-        "spectrum_complex": mean_spectrum_complex,
-        "amplitude_complex_v": mean_amplitude_complex_v,
-        "mean_amplitude_v": mean_amplitude_v,
-        "power_mean_v2": mean_power_v2,
-        "amplitude_rms_v": amplitude_rms_v,
-        "complex_error": complex_error,
-        "snr_db": snr_db,
-    }
+    results = analyze_captures(captures, config, dft_times_s=dft_times_s)
 
     if config["plot"]["enabled"]:
         plot_results(results)

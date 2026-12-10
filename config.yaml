@@ -42,7 +42,7 @@ output:
   directory: outputs/noise
 
 plot:
-  enabled: false
+  enabled: true
   figsize: [10, 4]
   linewidth: 0.7
   grid_alpha: 0.3
