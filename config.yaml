@@ -1,9 +1,7 @@
 # Units are seconds, volts, Hz, and samples unless a key says otherwise.
 # Edit this file, then run: uv run python main.py
-# Relative output paths are resolved against this file's directory.
-mode:
-  dummy: false # true prepares locally without upload or acquisition
-  record: true # true runs the acquisition and saves CSVs to output.directory
+# Relative output paths are resolved against the process working directory.
+mode: read # record: hardware acquisition; dummy: local generation; read: saved CSVs
 
 connection:
   host: rp-f0f7aa.local
@@ -11,6 +9,7 @@ connection:
   socket_timeout_s: 5.0
 
 waveform:
+  type: triangle # waveform selected by RecordTransient.prepare_signal()
   one_second: false # debug mode scales time and divides frequency by the factor below
   debug_time_factor: 100
   fundamental_hz: 105000
@@ -39,7 +38,7 @@ acquisition:
   read_block_samples: 8192
 
 output:
-  save_data: true
+  save_data: false
   directory: outputs/noise
 
 plot:
@@ -48,12 +47,17 @@ plot:
   linewidth: 0.7
   grid_alpha: 0.3
 
-# Settings for DataProcessor(capture, config). main.py currently reads saved
-# capture CSVs from output.directory and compares the four averaging methods.
+# Settings for DataProcessor(capture, config=config), shared by all three modes.
 fft:
   padding_factor: 8
   cutoff_khz: null # retain all bins, including the 525 kHz fifth harmonic
   window: blackmanharris
+
+# Measured spectral SNR; separate from noise.snr_db used to generate noise.
+# Inclusive frequency bands in kHz. Keep them fixed across averaging comparisons.
+snr:
+  signal_band_khz: [100, 110] # search around the 105 kHz fundamental
+  noise_band_khz: [200, 250] # starting band; verify it is free of peaks/leakage in measured data
 
 averaging:
   N: 128 # number of captures to average (None means all)

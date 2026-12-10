@@ -33,7 +33,7 @@ class FakeSocket:
 class TransientTests(unittest.TestCase):
     def setUp(self):
         self.config = deepcopy(DEFAULTS)
-        self.config["mode"]["dummy"] = True
+        self.config["mode"] = "dummy"
         self.config["noise"]["enabled"] = False
 
     def test_constructor_has_no_io_and_keeps_independent_settings(self):
@@ -43,6 +43,15 @@ class TransientTests(unittest.TestCase):
         self.assertEqual(experiment.duration_s, 0.010)
         self.assertIsNone(experiment.generated_samples)
         self.assertIsNone(experiment.voltage_v)
+
+    def test_run_rejects_read_and_invalid_modes_before_preparation(self):
+        for mode in ("read", "unknown", {"dummy": True}):
+            self.config["mode"] = mode
+            experiment = RecordTransient(self.config)
+            with self.subTest(mode=mode), patch.object(experiment, "prepare_signal") as prepare:
+                with self.assertRaises(ValueError):
+                    experiment.run()
+                prepare.assert_not_called()
 
     def test_dummy_waveform_units_and_debug_scaling(self):
         for debug in (False, True):
@@ -70,7 +79,7 @@ class TransientTests(unittest.TestCase):
         self.assertFalse(np.array_equal(a, b))
 
     def test_hardware_upload_arm_trigger_and_capture(self):
-        self.config["mode"]["dummy"] = False
+        self.config["mode"] = "record"
         self.config["waveform"].update(duration_s=8e-6, min_duration_s=1e-6)
         self.config["acquisition"].update(adc_rate_hz=64_000_000,
                                           pre_trigger_s=4e-6, post_trigger_s=4e-6)

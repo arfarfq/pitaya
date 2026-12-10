@@ -1,26 +1,39 @@
 # Pitaya / Racetrap signal processing
 
-Run the four averaging methods on saved captures:
+Select one mode in `config.yaml`, then run:
 
 ```sh
 uv run python main.py
 ```
 
-`main.py` reads `capture_*.csv` from the directory configured by
-`output.directory` (default `outputs/`). Paths are resolved relative to
-`config.yaml`. Each CSV must contain `time_s` and `voltage_v` columns.
-Use captures recorded with the same experiment settings and aligned triggers.
-Matching time axes alone do not prove physical alignment or independent noise.
+```yaml
+mode: read
+```
 
-The current entry point processes saved data only. It does not generate signals,
-connect to the board, or write new capture files. Hardware settings and
-`output.save_data` are not used in this offline workflow. `plot.enabled` controls
-the comparison figure.
+| Mode | Behavior |
+| --- | --- |
+| `record` | Generate and upload fresh waveforms, acquire from the board, and process the captures. |
+| `dummy` | Generate fresh simulated captures locally without hardware and process them. |
+| `read` | Load saved `capture_*.csv` files and process them without hardware. |
+
+The default is `read`. Replace the previous `mode.record`/`mode.dummy` flags
+with this single value; unknown values are rejected before experiment I/O.
+`averaging.N` selects the number of captures. It must be a positive integer
+for `record` and `dummy`; in `read`, null loads all available files.
+
+`output.directory` is currently `outputs/noise`; relative paths resolve from
+the process working directory. CSVs must contain `time_s` and `voltage_v`.
+`output.save_data` controls individual CSV saving in `record` and `dummy`;
+`read` does not write new captures. `plot.enabled` controls the comparison figure.
+
+Use saved captures recorded with the same experiment settings and aligned
+triggers. Matching time axes alone do not prove physical alignment or
+independent noise.
 
 ## DataProcessor and Capture
 
 `Capture` holds one capture's `time_s`, `voltage_v`, `frequency_khz`, and
-normalized complex `spectrum`. Pass it to `DataProcessor(capture, config)`;
+normalized complex `spectrum`. Pass it to `DataProcessor(capture, config=config)`;
 the processor keeps that same object as `.data` and fills its FFT fields.
 There are no separate `x` and `y` arrays on the processor.
 Every `dft()` call recalculates and updates the container; no FFT is reused.
@@ -30,7 +43,7 @@ import numpy as np
 from src.data_processor import Capture, DataProcessor
 
 capture = Capture(time_s, voltage_v)
-processor = DataProcessor(capture, config)
+processor = DataProcessor(capture, config=config)
 frequency_khz, spectrum = processor.dft()
 amplitude_v = np.abs(capture.spectrum)
 ```
@@ -56,6 +69,20 @@ power_d, amplitude_rms_d = processor.average_power_spectra(captures)  # D
 Method D returns squared peak amplitude in V² and its square root in V,
 following the protocol; it is not a PSD in V²/Hz.
 
+`main()` prints spectral SNR for A-D and returns it in
+`results["snr_db"]`, keyed by `"A"`, `"B"`, `"C"`, and `"D"`. All methods
+use the inclusive `snr.signal_band_khz` and `snr.noise_band_khz` config bands,
+with peak signal amplitude divided by RMS spectral noise amplitude. Check
+that the noise band is free of peaks and leakage in measured data. Method D
+uses RMS spectral amplitude, rather than passing squared amplitude to SNR.
+
+`processor.snr_calc()` stores SNR in the attached `Capture.snr_db`;
+`dft()` clears that value when recalculating the FFT. For a spectrum without
+a time-domain capture, use
+`processor.snr_calc(frequency_khz=frequency, spectrum=spectrum)` to return
+SNR without changing an attached capture. Individual captures and the method A
+averaged capture retain their own SNR values.
+
 ## Run a selected number of captures
 
 ```python
@@ -65,6 +92,7 @@ from copy import deepcopy
 from src.config import DEFAULTS
 
 config = deepcopy(DEFAULTS)
+config["mode"] = "read"
 config["averaging"]["N"] = 4  # first four sorted captures; null in YAML uses all
 results = main(config)
 average_capture = results["average_capture"]

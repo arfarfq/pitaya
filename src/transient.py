@@ -14,6 +14,8 @@ import time
 import numpy as np
 import matplotlib.pyplot as plt
 
+from src.config import validate_mode
+
 
 class RecordTransient:
     """Manage preparation, upload and capture of one transient experiment."""
@@ -90,6 +92,24 @@ class RecordTransient:
         square = np.where(active, high, low)
         return time_s, square
 
+    def generate_sine(self):
+        """Return a normalized sine wave with explicit frequency (Hz) and phase (radians)."""
+        self.validate_duration(self.duration_s)
+        
+        duration_s = self.duration_s
+        waveform_samples = self.config["waveform"]["samples"]
+        frequency_hz = self.config["waveform"]["sine_frequency_hz"]
+        phase_rad = self.config["waveform"]["phase_rad"]
+
+        if not math.isfinite(frequency_hz) or frequency_hz <= 0:
+            raise ValueError("frequency_hz must be finite and positive")
+        if not math.isfinite(phase_rad):
+            raise ValueError("phase_rad must be finite")
+
+        time_s = np.arange(waveform_samples) * (duration_s / waveform_samples)
+        sine = np.sin(2 * np.pi * frequency_hz * time_s + phase_rad)
+        return time_s, sine
+
     def add_white_noise(self, samples):
         """Add independent Gaussian noise, scaling signal and noise together to preserve SNR."""
         noise = self.config["noise"]
@@ -134,7 +154,12 @@ class RecordTransient:
         # A new preparation invalidates data from the previous run.
         self.generated_time_s = self.generated_samples = None
         self.time_s = self.voltage_v = None
-        times, samples = self.generate_triangle()
+
+        if self.config["waveform"]["type"] == "triangle":
+            times, samples = self.generate_triangle()
+
+        elif self.config["waveform"]["type"] == "sine":
+            times, samples = self.generate_sine()
         if self.config["noise"]["enabled"]:
             samples = self.add_white_noise(samples)
         self.generated_time_s, self.generated_samples = times, samples
@@ -302,11 +327,6 @@ class RecordTransient:
         self.time_s, self.voltage_v = time_s, voltage_v
         return self.time_s, self.voltage_v
 
-    # Optional actions on data.
-
-    def process_signal(self, time_s, voltage_v):
-        """Placeholder: signal-processing steps have not yet been defined."""
-        pass
 
     def plot_signal(self, time_s, voltage_v, *, show=True):
         """Plot voltage against time in milliseconds; return the figure and axes."""
@@ -314,7 +334,7 @@ class RecordTransient:
         figsize = tuple(plot["figsize"])
         linewidth = plot["linewidth"]
         grid_alpha = plot["grid_alpha"]
-        title = "Generated waveform (dummy)" if self.config["mode"]["dummy"] else "Hardware capture"
+        title = "Generated waveform (dummy)" if self.config["mode"] == "dummy" else "Hardware capture"
         fig, ax = plt.subplots(figsize=figsize, layout="constrained")
         # Convert only the display axis; stored timestamps stay in seconds.
         ax.plot(np.asarray(time_s) * 1000, voltage_v, linewidth=linewidth)
@@ -340,13 +360,16 @@ class RecordTransient:
         Saving and plotting are separate explicit actions. Repeated calls use
         fresh noise from the same random generator.
         """
+        mode = validate_mode(self.config["mode"])
+        if mode == "read":
+            raise ValueError("RecordTransient.run() requires mode 'record' or 'dummy'; use main() to read files")
         amplitude_v = self.config["waveform"]["amplitude_v"]
         if not math.isfinite(amplitude_v) or not 0 < amplitude_v <= 1:
             raise ValueError("amplitude_v must be greater than 0 and at most 1 V")
         
         times, samples = self.prepare_signal()
 
-        if self.config["mode"]["dummy"]:
+        if mode == "dummy":
             # Return the generated voltage directly, without opening any sockets.
             self.time_s, self.voltage_v = times, amplitude_v * samples
             return self.time_s, self.voltage_v

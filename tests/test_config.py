@@ -36,7 +36,7 @@ from src.config import CONFIG_PATH, DEFAULTS
 from src.data_processor import Capture, DataProcessor
 
 assert CONFIG_PATH.is_file()
-processor = DataProcessor(Capture(np.arange(16) * 1e-6, np.ones(16)), DEFAULTS)
+processor = DataProcessor(Capture(np.arange(16) * 1e-6, np.ones(16)), config=DEFAULTS)
 assert processor.config['fft']['padding_factor'] == DEFAULTS['fft']['padding_factor']
 assert processor.config['fft']['cutoff_khz'] == DEFAULTS['fft']['cutoff_khz']
 frequencies, amplitudes = processor.dft()

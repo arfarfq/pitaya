@@ -6,7 +6,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from src.config import CONFIG_PATH, DEFAULTS
+from src.config import CONFIG_PATH, DEFAULTS, validate_mode
 from pathlib import Path
 
 from src.data_processor import Capture, DataProcessor
@@ -25,9 +25,6 @@ def timer(func):
             print(f"{func.__name__} took {elapsed:.4f} seconds")
     
     return wrapper
-
-
-
 
 def plot_results(results):
     """Show the same time/spectrum comparison as average.ipynb."""
@@ -71,24 +68,27 @@ def plot_results(results):
 
 @timer
 def fft_agg(captures, config):
+    """Calculate and store each capture's FFT and spectral SNR."""
 
     for capture in captures.values():
-            processor = DataProcessor(capture, config)
-            processor.dft()
+        processor = DataProcessor(capture, config=config)
+        processor.dft()
+        processor.snr_calc()
+            
 
-    return processor
 
 @timer
 def main(config=DEFAULTS):
     """Record or load N captures, process, compare and optionally plot.
 
     Select captures from matching experiment settings and aligned triggers.
-    Recording uses hardware unless mode.dummy is enabled.
+    mode selects hardware recording, dummy generation, or saved-file reading.
     """
     config = config.copy()
     N = config["averaging"]["N"]
 
-    record_signal = config["mode"]["record"]
+    mode = validate_mode(config["mode"])
+    record_signal = mode != "read"
     if (N is not None and (isinstance(N, bool) or not isinstance(N, int) or N <= 0)) or (record_signal and N is None):
         raise ValueError("N must be a positive integer (or None when reading files)")
     output_dir = Path(config["output"]["directory"])
@@ -126,13 +126,15 @@ def main(config=DEFAULTS):
         ):
             raise ValueError("Captures must have matching time grids before averaging")
 
-    processor = fft_agg(captures, config)
+    # Performs FFT on all captures and stores the results in each Capture object.
+    fft_agg(captures, config) 
 
+    processor = DataProcessor(config=config) 
 
     # A: average the voltages and calculate the FFT of that average.
     voltage_mean = processor.average_time_domain(captures)
     average_capture = Capture(captures[0].time_s, voltage_mean)
-    average_processor = DataProcessor(average_capture, config)
+    average_processor = DataProcessor(average_capture, config=config)
     average_processor.dft()
 
     # B, C and D: average the individual normalized spectra in different ways.
@@ -140,10 +142,21 @@ def main(config=DEFAULTS):
     mean_amplitude_v = processor.average_amplitude_spectra(captures)
     mean_power_v2, amplitude_rms_v = processor.average_power_spectra(captures)
 
+    frequency = average_capture.frequency_khz
+    snr_db = {
+        "A": average_processor.snr_calc(),
+        "B": processor.snr_calc(frequency_khz=frequency, spectrum=mean_spectrum_complex),
+        "C": processor.snr_calc(frequency_khz=frequency, spectrum=mean_amplitude_v),
+        # snr_calc expects amplitude; D's squared-amplitude output is in V².
+        "D": processor.snr_calc(frequency_khz=frequency, spectrum=amplitude_rms_v),
+    }
+
     np.testing.assert_allclose(average_capture.spectrum, mean_spectrum_complex, rtol=1e-10, atol=1e-12)
     complex_error = np.max(np.abs(average_capture.spectrum - mean_spectrum_complex))
     print(f"Processed {len(captures)} captures, each with {len(captures[0].time_s):,} samples.")
     print(f"A and B agree. Maximum complex FFT difference: {complex_error:.3g}")
+    for method, value in snr_db.items():
+        print(f"Method {method} SNR: {value:.2f} dB")
 
     results = {
         "captures": captures,
@@ -154,6 +167,7 @@ def main(config=DEFAULTS):
         "power_mean_v2": mean_power_v2,
         "amplitude_rms_v": amplitude_rms_v,
         "complex_error": complex_error,
+        "snr_db": snr_db,
     }
 
     if config["plot"]["enabled"]:

@@ -17,6 +17,7 @@ class SavedCaptureWorkflowTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.config = deepcopy(main.DEFAULTS)
+        self.config["mode"] = "read"
         self.config["output"]["directory"] = self.directory.name
         self.config["plot"]["enabled"] = False
         self.config["fft"].update(window="boxcar", padding_factor=1, cutoff_khz=None)
@@ -32,7 +33,11 @@ class SavedCaptureWorkflowTests(unittest.TestCase):
         self.save_capture("capture_2.csv", -self.voltage)
         self.save_capture("generated_1.csv", self.voltage * 20)
         before = sorted(Path(self.directory.name).iterdir())
-        with patch("socket.create_connection", side_effect=AssertionError("Unexpected hardware")):
+        # Exact cancellation has undefined SNR; this test checks averaging/I/O.
+        with (
+            patch("socket.create_connection", side_effect=AssertionError("Unexpected hardware")),
+            patch("main.DataProcessor.snr_calc", return_value=0.0),
+        ):
             results = main.main(self.config)
         self.assertEqual(len(results["captures"]), 2)
         self.assertIsInstance(results["captures"][0], Capture)
@@ -73,17 +78,28 @@ class SavedCaptureWorkflowTests(unittest.TestCase):
                 main.main(self.config)
 
     def test_recording_requires_positive_integer_count_before_io(self):
-        self.config["record"]["enabled"] = True
-        for count in (None, 0, -1, 1.5, True):
-            self.config["averaging"]["N"] = count
-            with self.subTest(count=count), patch("main.RecordTransient") as experiment:
-                with self.assertRaisesRegex(ValueError, "positive integer"):
-                    main.main(self.config)
-                experiment.assert_not_called()
+        for mode in ("record", "dummy"):
+            self.config["mode"] = mode
+            for count in (None, 0, -1, 1.5, True):
+                self.config["averaging"]["N"] = count
+                with self.subTest(mode=mode, count=count), patch("main.RecordTransient") as experiment:
+                    with self.assertRaisesRegex(ValueError, "positive integer"):
+                        main.main(self.config)
+                    experiment.assert_not_called()
+
+    def test_invalid_mode_is_rejected_before_io(self):
+        for mode in ("unknown", None, True, {"record": False, "dummy": True}):
+            self.config["mode"] = mode
+            with self.subTest(mode=mode), patch("main.RecordTransient") as experiment:
+                with patch("main.pd.read_csv") as read_csv:
+                    with self.assertRaisesRegex(ValueError, "mode must be"):
+                        main.main(self.config)
+                    experiment.assert_not_called()
+                    read_csv.assert_not_called()
 
     def test_recording_reuses_generator_and_saves_without_overwriting(self):
-        self.config["record"]["enabled"] = True
-        self.config["mode"]["dummy"] = True
+        self.config["mode"] = "dummy"
+        self.config["output"]["save_data"] = True
         self.config["averaging"]["N"] = 2
         self.config["noise"].update(enabled=True, seed=42)
         self.save_capture("capture_1.csv", self.voltage)
@@ -98,12 +114,12 @@ class SavedCaptureWorkflowTests(unittest.TestCase):
             np.testing.assert_allclose(saved["voltage_v"], capture.voltage_v)
 
     def test_hardware_recording_processes_returned_captures_without_saving(self):
-        self.config["record"]["enabled"] = True
-        self.config["mode"]["dummy"] = False
+        self.config["mode"] = "record"
         self.config["output"]["save_data"] = False
         self.config["averaging"]["N"] = 2
         with (
             patch.object(main.RecordTransient, "upload_signal") as upload,
+            patch("main.DataProcessor.snr_calc", return_value=0.0),
             patch.object(main.RecordTransient, "capture_signal",
                          side_effect=[(self.time, self.voltage), (self.time, -self.voltage)]) as capture,
         ):
