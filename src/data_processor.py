@@ -5,7 +5,7 @@ from curses import wrapper
 import numpy as np
 from scipy.signal.windows import get_window
 from dataclasses import dataclass
-
+from scipy.signal import find_peaks
 
 @dataclass
 class Capture:
@@ -15,6 +15,10 @@ class Capture:
     frequency_khz: np.ndarray = None
     spectrum: np.ndarray = None
     snr_db: float = None
+    fwhm: float | None = None
+    fundamental_khz: float | None = None
+    harmonics: list[dict] | None = None
+    noise_floor_v: float | None = None
 
     def __post_init__(self):
         self.time_s = np.array(self.time_s, dtype=float, copy=True)
@@ -36,6 +40,10 @@ class DataProcessor:
         if self.data is None:
             raise ValueError("Assign a Capture before calling dft()")
         self.data.snr_db = None
+        self.data.noise_floor_v = None
+        self.data.fwhm = None
+        self.data.fundamental_khz = None
+        self.data.harmonics = None
         settings = self.config["fft"]
         time_s = self.data.time_s
         voltage_v = self.data.voltage_v
@@ -90,7 +98,8 @@ class DataProcessor:
         spectral amplitude: SNR = 20*log10(peak amplitude / noise RMS).
         Use the same bands and FFT settings when comparing captures.
 
-        With no arguments, use the attached Capture and update its snr_db.
+        With no arguments, update the attached Capture's snr_db and
+        noise_floor_v (RMS spectral amplitude in the configured noise band).
         Alternatively, provide both frequency_khz and spectrum to measure an
         averaged complex or amplitude spectrum without modifying a Capture.
         For method D, supply RMS amplitude in V, not squared amplitude in V².
@@ -106,6 +115,7 @@ class DataProcessor:
             if self.data is None:
                 raise ValueError("Provide a Capture or both frequency_khz and spectrum")
             self.data.snr_db = None
+            self.data.noise_floor_v = None
             frequency_khz = self.data.frequency_khz
             spectrum = self.data.spectrum
             if frequency_khz is None or spectrum is None:
@@ -139,6 +149,8 @@ class DataProcessor:
         noise = amplitude[masks[1]]
         # Scale the RMS calculation to avoid overflow/underflow from squaring.
         noise_scale = noise.max()
+        a_noise = (0.0 if noise_scale == 0 else
+                   float(noise_scale * np.sqrt(np.mean((noise / noise_scale) ** 2))))
         if noise_scale == 0:
             if a_peak == 0:
                 raise ValueError("SNR is undefined when signal and noise amplitudes are zero")
@@ -146,11 +158,114 @@ class DataProcessor:
         elif a_peak == 0:
             snr_db = -np.inf
         else:
-            a_noise = noise_scale * np.sqrt(np.mean((noise / noise_scale) ** 2))
             snr_db = 20 * (np.log10(a_peak) - np.log10(a_noise))
         if use_capture:
             self.data.snr_db = snr_db
+            self.data.noise_floor_v = a_noise
         return snr_db
+
+
+    def _amplitude_spectrum(self):
+        """Validate the attached FFT and return its frequency and magnitude."""
+        if self.data is None:
+            raise ValueError("Assign a Capture and call dft() first")
+        if self.data.frequency_khz is None or self.data.spectrum is None:
+            raise ValueError("Call dft() first")
+        frequency = np.asarray(self.data.frequency_khz)
+        amplitude = np.abs(self.data.spectrum)
+        if (frequency.ndim != 1 or amplitude.ndim != 1
+                or frequency.shape != amplitude.shape or frequency.size < 2
+                or not np.isfinite(frequency).all()
+                or not np.isfinite(amplitude).all()
+                or np.any(np.diff(frequency) <= 0)):
+            raise ValueError("FFT requires matching finite 1D arrays with increasing frequencies")
+        return frequency, amplitude
+
+    @staticmethod
+    def _frequency_band_mask(frequency, band_khz):
+        bounds = np.asarray(band_khz, dtype=float)
+        if (bounds.shape != (2,) or not np.isfinite(bounds).all()
+                or not 0 <= bounds[0] < bounds[1]):
+            raise ValueError("Frequency band must contain finite bounds 0 <= low < high in kHz")
+        return (frequency >= bounds[0]) & (frequency <= bounds[1])
+
+    def peak_fwhm(self, *, band_khz=None):
+        """Return and store amplitude FWHM in kHz for the strongest peak.
+
+        Optionally select the peak within an inclusive frequency band; crossings
+        use the full spectrum. Half maximum is relative to zero, so subtract any
+        background first. Missing crossings or a zero spectrum raise ValueError.
+        """
+        if self.data is not None:
+            self.data.fwhm = None
+        x, y = self._amplitude_spectrum()
+        candidates = np.arange(x.size)
+        if band_khz is not None:
+            candidates = candidates[self._frequency_band_mask(x, band_khz)]
+        if candidates.size == 0:
+            raise ValueError("Peak band contains no frequency bins")
+        peak = candidates[np.argmax(y[candidates])]
+        if y[peak] == 0:
+            raise ValueError("FWHM is undefined for a zero peak")
+        half_max = y[peak] / 2
+        left = np.flatnonzero(y[:peak] <= half_max)
+        right = np.flatnonzero(y[peak + 1:] <= half_max)
+        if not left.size or not right.size:
+            raise ValueError("FWHM requires half-maximum crossings on both sides of the peak")
+        i = left[-1]
+        j = peak + 1 + right[0]
+
+        def crossing(a, b):
+            return x[a] + (half_max - y[a]) * (x[b] - x[a]) / (y[b] - y[a])
+
+        width = float(crossing(j - 1, j) - crossing(i, i + 1))
+        self.data.fwhm = width
+        return width
+
+    def harmonic_detection(self, prominence=None, tolerance_khz=None):
+        """Return and store (fundamental_khz, harmonics) from FFT magnitudes.
+
+        Choose the strongest significant peak in snr.signal_band_khz as the
+        fundamental. No qualifying peak returns (None, []). Arguments override
+        harmonic_detection settings; absent settings default to 0.1 and 0.5 kHz.
+        Prominence is a fraction of the largest magnitude in the full spectrum.
+        """
+        if self.data is not None:
+            self.data.fundamental_khz = None
+            self.data.harmonics = None
+        settings = self.config.get("harmonic_detection", {})
+        if prominence is None:
+            prominence = settings.get("prominence", 0.1)
+        if tolerance_khz is None:
+            tolerance_khz = settings.get("tolerance_khz", 0.5)
+        if not np.isfinite(prominence) or not 0 <= prominence <= 1:
+            raise ValueError("prominence must be a finite fraction between 0 and 1")
+        if not np.isfinite(tolerance_khz) or tolerance_khz < 0:
+            raise ValueError("tolerance_khz must be finite and nonnegative")
+        frequencies, amplitude = self._amplitude_spectrum()
+        band = self._frequency_band_mask(
+            frequencies, self.config["snr"]["signal_band_khz"])
+        peaks, _ = find_peaks(amplitude, prominence=prominence * amplitude.max())
+        peaks = peaks[frequencies[peaks] > 0]
+        candidates = peaks[band[peaks]]
+        if candidates.size == 0:
+            self.data.harmonics = []
+            return None, self.data.harmonics
+        fundamental_index = candidates[np.argmax(amplitude[candidates])]
+        fundamental_freq = frequencies[fundamental_index]
+        harmonics = []
+        for index in peaks:
+            freq = frequencies[index]
+            order = int(round(freq / fundamental_freq))
+            if order >= 2 and abs(freq - order * fundamental_freq) <= tolerance_khz:
+                harmonics.append({
+                    "order": order,
+                    "frequency_khz": float(freq),
+                    "amplitude": float(amplitude[index]),
+                })
+        self.data.fundamental_khz = float(fundamental_freq)
+        self.data.harmonics = harmonics
+        return self.data.fundamental_khz, self.data.harmonics
 
     def average_time_domain(self, captures):
         """A: average capture voltages; call dft() on the result next."""

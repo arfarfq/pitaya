@@ -59,6 +59,11 @@ snr:
   signal_band_khz: [100, 110] # search around the 105 kHz fundamental
   noise_band_khz: [200, 250] # starting band; verify it is free of peaks/leakage in measured data
 
+harmonic_detection:
+  prominence: 0.1 # fraction of the largest FFT magnitude
+  tolerance_khz: 0.5 # allowed deviation from an integer multiple of the fundamental
+  # The fundamental is selected within snr.signal_band_khz.
+
 averaging:
   N: 128 # number of captures to average (None means all)
   method: complex # 'complex', 'amplitude', or 'power'

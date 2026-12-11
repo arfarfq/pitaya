@@ -38,6 +38,9 @@ class AveragingSnrTests(unittest.TestCase):
         self.assertEqual(results["average_capture"].snr_db, results["snr_db"]["A"])
         for capture in results["captures"].values():
             self.assertTrue(np.isfinite(capture.snr_db))
+            mask = (capture.frequency_khz >= 200) & (capture.frequency_khz <= 250)
+            self.assertAlmostEqual(capture.noise_floor_v,
+                                   np.sqrt(np.mean(np.abs(capture.spectrum[mask]) ** 2)))
 
         frequency = results["average_capture"].frequency_khz
         signal = (frequency >= 100) & (frequency <= 110)
@@ -53,6 +56,8 @@ class AveragingSnrTests(unittest.TestCase):
             expected = 20 * np.log10(amplitude[signal].max()
                                      / np.sqrt(np.mean(amplitude[noise] ** 2)))
             self.assertAlmostEqual(results["snr_db"][method], expected)
+            self.assertAlmostEqual(results["averaged_captures"][method].noise_floor_v,
+                                   np.sqrt(np.mean(amplitude[noise] ** 2)))
         self.assertGreater(results["snr_db"]["A"], results["snr_db"]["C"])
         self.assertGreater(results["snr_db"]["A"], results["snr_db"]["D"])
 

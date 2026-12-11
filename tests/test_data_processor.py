@@ -140,6 +140,7 @@ class DataProcessorTests(unittest.TestCase):
         processor = DataProcessor(capture, config=self.config)
         self.assertAlmostEqual(processor.snr_calc(),
                                20 * np.log10(10 / np.sqrt(5)))
+        self.assertAlmostEqual(capture.noise_floor_v, np.sqrt(5))
 
     def test_snr_requires_fft_and_valid_separate_populated_bands(self):
         processor = DataProcessor(Capture(self.x, self.y), config=self.config)
@@ -164,13 +165,16 @@ class DataProcessorTests(unittest.TestCase):
         for spectrum, expected in (([1, 0, 0], np.inf), ([0, 1, 1], -np.inf)):
             capture.spectrum = np.array(spectrum, dtype=complex)
             self.assertEqual(processor.snr_calc(), expected)
+            self.assertEqual(capture.noise_floor_v, 0 if expected == np.inf else 1)
         capture.spectrum = np.zeros(3, dtype=complex)
         with self.assertRaisesRegex(ValueError, "undefined"):
             processor.snr_calc()
+        self.assertIsNone(capture.noise_floor_v)
 
     def test_snr_accepts_explicit_spectra_without_modifying_capture(self):
         capture = Capture(self.x, self.y)
         capture.snr_db = 42.0
+        capture.noise_floor_v = 7.0
         frequency = np.array([105, 200, 210])
         spectrum = np.array([10j, 1, 3])
         processor = DataProcessor(capture, config=self.config)
@@ -179,6 +183,7 @@ class DataProcessorTests(unittest.TestCase):
             self.assertAlmostEqual(
                 processor.snr_calc(frequency_khz=frequency, spectrum=values), expected)
             self.assertEqual(capture.snr_db, 42.0)
+            self.assertEqual(capture.noise_floor_v, 7.0)
         processor = DataProcessor(config=self.config)
         self.assertAlmostEqual(
             processor.snr_calc(frequency_khz=frequency, spectrum=spectrum), expected)
@@ -196,3 +201,126 @@ class DataProcessorTests(unittest.TestCase):
             self.assertEqual(capture.snr_db, expected)
         processor.dft()
         self.assertIsNone(capture.snr_db)
+        self.assertIsNone(capture.noise_floor_v)
+
+
+class PeakAnalysisTests(unittest.TestCase):
+    def setUp(self):
+        self.config = deepcopy(DEFAULTS)
+        self.capture = Capture([0, 1], [0, 0])
+        self.processor = DataProcessor(self.capture, config=self.config)
+
+    def spectrum(self, frequencies, amplitudes, phases=None):
+        self.capture.frequency_khz = np.asarray(frequencies, dtype=float)
+        amplitude = np.asarray(amplitudes, dtype=float)
+        self.capture.spectrum = amplitude.astype(complex)
+        if phases is not None:
+            self.capture.spectrum *= np.exp(1j * np.asarray(phases))
+
+    def test_interpolated_width_is_phase_independent_and_stored(self):
+        self.spectrum([100, 102, 105, 109, 110], [0, 2, 8, 2, 0],
+                      [0, 2, np.pi, -1, 0])
+        self.assertAlmostEqual(self.processor.peak_fwhm(), 14 / 3)
+        self.assertAlmostEqual(self.capture.fwhm, 14 / 3)
+
+    def test_width_can_select_peak_in_band(self):
+        self.spectrum([0, 1, 2, 3, 4, 5, 6], [0, 2, 0, 0, 10, 10, 0])
+        self.assertAlmostEqual(self.processor.peak_fwhm(), 2)
+        self.assertAlmostEqual(self.processor.peak_fwhm(band_khz=(0, 2)), 1)
+        with self.assertRaisesRegex(ValueError, 'no frequency bins'):
+            self.processor.peak_fwhm(band_khz=(10, 20))
+
+    def test_width_rejects_missing_crossings_and_clears_previous_result(self):
+        for amplitudes in ([1, 0.5, 0], [0, 0.5, 1], [0.8, 1, 0.8], [0, 0, 0]):
+            with self.subTest(amplitudes=amplitudes):
+                self.spectrum([0, 1, 2], amplitudes)
+                self.capture.fwhm = 42
+                with self.assertRaises(ValueError):
+                    self.processor.peak_fwhm()
+                self.assertIsNone(self.capture.fwhm)
+
+    def test_width_is_a_dataclass_field_and_fft_invalidates_it(self):
+        from dataclasses import fields
+        self.assertIn('fwhm', [field.name for field in fields(Capture)])
+        self.capture.fwhm = 42
+        self.processor.dft()
+        self.assertIsNone(self.capture.fwhm)
+
+    def test_harmonics_use_signal_band_and_magnitudes(self):
+        self.spectrum([0, 10, 20, 100, 105, 110, 200, 210, 220, 310, 315, 320],
+                      [0, 0.2, 0, 0, 1, 0, 0, 0.5, 0, 0, 0.25, 0],
+                      np.linspace(0, 2 * np.pi, 12))
+        fundamental, harmonics = self.processor.harmonic_detection()
+        self.assertEqual(fundamental, 105)
+        self.assertEqual([h['order'] for h in harmonics], [2, 3])
+        np.testing.assert_allclose([h['amplitude'] for h in harmonics], [0.5, 0.25])
+
+    def test_explicit_harmonic_settings_override_config_and_missing_section_works(self):
+        self.spectrum([100, 105, 110, 200, 210.4, 220], [0, 1, 0, 0, 0.2, 0])
+        self.config['harmonic_detection'] = {'prominence': 0.5, 'tolerance_khz': 0.1}
+        self.assertEqual(self.processor.harmonic_detection(), (105, []))
+        self.assertEqual(len(self.processor.harmonic_detection(0.1, 0.5)[1]), 1)
+        self.assertEqual(self.processor.harmonic_detection(0.1, 0.1), (105, []))
+        del self.config['harmonic_detection']
+        self.assertEqual(len(self.processor.harmonic_detection()[1]), 1)
+
+    def test_harmonics_require_a_significant_fundamental_in_band(self):
+        for amplitudes in ([0, 0, 0, 0, 1, 0], [0, 0, 0, 0, 0, 0]):
+            self.spectrum([100, 105, 110, 200, 210, 220], amplitudes)
+            self.assertEqual(self.processor.harmonic_detection(), (None, []))
+
+    def test_analysis_requires_valid_fft(self):
+        for method in (self.processor.peak_fwhm, self.processor.harmonic_detection):
+            with self.assertRaisesRegex(ValueError, 'Call dft'):
+                method()
+            for frequency, amplitude in (([], []), ([1, 0], [0, 1]),
+                                         ([0, 1], [1]), ([0, np.nan], [0, 1]),
+                                         ([0, 1], [0, np.inf])):
+                with self.subTest(method=method.__name__, frequency=frequency):
+                    self.spectrum(frequency, amplitude)
+                    with self.assertRaises(ValueError):
+                        method()
+            self.capture.frequency_khz = None
+            self.capture.spectrum = None
+
+    def test_invalid_settings_are_rejected(self):
+        self.spectrum([100, 105, 110], [0, 1, 0])
+        for kwargs in ({'prominence': -1}, {'prominence': np.nan},
+                       {'prominence': 2}, {'tolerance_khz': -1},
+                       {'tolerance_khz': np.inf}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                self.processor.harmonic_detection(**kwargs)
+        for band in ((110, 100), (-1, 100), (100,), (100, np.nan)):
+            with self.subTest(band=band), self.assertRaises(ValueError):
+                self.processor.peak_fwhm(band_khz=band)
+
+    def test_detection_fields_follow_the_spectrum_lifecycle(self):
+        self.assertIsNone(self.capture.fundamental_khz)
+        self.assertIsNone(self.capture.harmonics)
+        self.spectrum([100, 105, 110, 200, 210, 220], [0, 1, 0, 0, 0.5, 0])
+        fundamental, harmonics = self.processor.harmonic_detection()
+        self.assertEqual(self.capture.fundamental_khz, fundamental)
+        self.assertEqual(self.capture.harmonics, harmonics)
+        self.assertEqual(harmonics[0]['order'], 2)
+
+        self.spectrum([100, 105, 110], [0, 1, 0])
+        self.processor.harmonic_detection()
+        self.assertEqual(self.capture.fundamental_khz, 105)
+        self.assertEqual(self.capture.harmonics, [])
+
+        self.spectrum([100, 105, 110], [0, 0, 0])
+        self.assertEqual(self.processor.harmonic_detection(), (None, []))
+        self.assertIsNone(self.capture.fundamental_khz)
+        self.assertEqual(self.capture.harmonics, [])
+
+        self.processor.dft()
+        self.assertIsNone(self.capture.fundamental_khz)
+        self.assertIsNone(self.capture.harmonics)
+
+    def test_failed_detection_clears_previous_result(self):
+        self.spectrum([100, 105, 110], [0, 1, 0])
+        self.processor.harmonic_detection()
+        with self.assertRaises(ValueError):
+            self.processor.harmonic_detection(prominence=-1)
+        self.assertIsNone(self.capture.fundamental_khz)
+        self.assertIsNone(self.capture.harmonics)

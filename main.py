@@ -94,7 +94,8 @@ def analyze_captures(captures, config, *, dft_times_s):
 
     DFT times include mean removal, windowing, FFT and normalization. Averaging
     times include array stacking and the method's amplitude/power conversion.
-    File I/O, acquisition, SNR, validation, printing and plotting are excluded.
+    File I/O, acquisition, spectral metrics, validation, printing and plotting
+    are excluded.
     Totals describe each method run independently; B-D reuse the same DFTs here.
     """
     processor = DataProcessor(config=config)
@@ -134,13 +135,38 @@ def analyze_captures(captures, config, *, dft_times_s):
         }
 
     frequency = average_capture.frequency_khz
-    snr_db = {
-        "A": average_processor.snr_calc(),
-        "B": processor.snr_calc(frequency_khz=frequency, spectrum=mean_spectrum_complex),
-        "C": processor.snr_calc(frequency_khz=frequency, spectrum=mean_amplitude_v),
-        # snr_calc expects amplitude; D's squared-amplitude output is in V².
-        "D": processor.snr_calc(frequency_khz=frequency, spectrum=amplitude_rms_v),
-    }
+    snr_db = {}
+
+    # Measure all methods on linear spectral amplitudes. Method D uses RMS
+    # amplitude, keeping its FWHM definition consistent with A-C.
+    averaged_captures = {}
+    fwhm_khz = {}
+    fwhm_errors = {}
+    fundamental_khz = {}
+    harmonics = {}
+    for method, spectrum in (
+        ("A", average_capture.spectrum),
+        ("B", mean_spectrum_complex),
+        ("C", mean_amplitude_v),
+        ("D", amplitude_rms_v),
+    ):
+        if method == "A":
+            metric_processor = average_processor
+        else:
+            metric_capture = Capture(average_capture.time_s, average_capture.voltage_v,
+                                     frequency_khz=frequency, spectrum=spectrum)
+            metric_processor = DataProcessor(metric_capture, config=config)
+        averaged_captures[method] = metric_processor.data
+        snr_db[method] = metric_processor.snr_calc()
+        metric_processor.data.snr_db = snr_db[method]
+        fundamental_khz[method], harmonics[method] = metric_processor.harmonic_detection()
+        try:
+            fwhm_khz[method] = metric_processor.peak_fwhm(
+                band_khz=config["snr"]["signal_band_khz"])
+        except ValueError as error:
+            # Cancellation, truncation or a missing band can make width undefined.
+            fwhm_khz[method] = None
+            fwhm_errors[method] = str(error)
 
     np.testing.assert_allclose(average_capture.spectrum, mean_spectrum_complex, rtol=1e-10, atol=1e-12)
     complex_error = np.max(np.abs(average_capture.spectrum - mean_spectrum_complex))
@@ -151,17 +177,28 @@ def analyze_captures(captures, config, *, dft_times_s):
         print(f"Method {method} SNR: {value:.2f} dB; "
               f"DFT ({timing['dft_count']}): {timing['dft_s']:.6f} s + "
               f"averaging: {timing['averaging_s']:.6f} s = {timing['total_s']:.6f} s")
+        width = fwhm_khz[method]
+        width_text = f"{width:.6g} kHz" if width is not None else f"unavailable ({fwhm_errors[method]})"
+        fundamental = fundamental_khz[method]
+        fundamental_text = f"{fundamental:.6g} kHz" if fundamental is not None else "not detected"
+        print(f"  FWHM: {width_text}; fundamental: {fundamental_text}; "
+              f"harmonics: {harmonics[method]}")
 
     results = {
         "captures": captures,
         "average_capture": average_capture,
-        "spectrum_complex": 20*np.log10(mean_spectrum_complex),
-        "amplitude_complex_v": 20*np.log10(mean_amplitude_complex_v),
-        "mean_amplitude_v": 20*np.log10(mean_amplitude_v),
-        "power_mean_v2": 20*np.log10(mean_power_v2),
-        "amplitude_rms_v": 10*np.log10(amplitude_rms_v),
+        "averaged_captures": averaged_captures,
+        "spectrum_complex": mean_spectrum_complex,
+        "amplitude_complex_v": mean_amplitude_complex_v,
+        "mean_amplitude_v": mean_amplitude_v,
+        "power_mean_v2": mean_power_v2,
+        "amplitude_rms_v": amplitude_rms_v,
         "complex_error": complex_error,
         "snr_db": snr_db,
+        "fwhm_khz": fwhm_khz,
+        "fwhm_errors": fwhm_errors,
+        "fundamental_khz": fundamental_khz,
+        "harmonics": harmonics,
         "timing_s": timing_s,
         "capture_dft_times_s": {key: dft_times_s[key] for key in captures},
     }

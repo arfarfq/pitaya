@@ -137,3 +137,46 @@ class SavedCaptureWorkflowTests(unittest.TestCase):
         show.assert_called_once()
         self.assertEqual(len(plt.gcf().axes), 6)
         plt.close("all")
+
+    def test_all_methods_report_width_and_harmonics_from_linear_amplitudes(self):
+        time = np.arange(4000) / 1e6
+        for i, (scale, phase) in enumerate(((1, 0), (2, np.pi / 2))):
+            voltage = scale * (np.cos(2 * np.pi * 105000 * time + phase)
+                               + 0.2 * np.cos(2 * np.pi * 315000 * time + phase))
+            self.save_capture(f'capture_{i + 1}.csv', voltage, time=time)
+        results = main.main(self.config)
+        scales = {'A': np.sqrt(5) / 2, 'B': np.sqrt(5) / 2,
+                  'C': 1.5, 'D': np.sqrt(2.5)}
+        self.assertEqual(results['fwhm_errors'], {})
+        for method, scale in scales.items():
+            with self.subTest(method=method):
+                self.assertAlmostEqual(results['fwhm_khz'][method], 0.25)
+                self.assertAlmostEqual(results['fundamental_khz'][method], 105)
+                capture = results['averaged_captures'][method]
+                self.assertEqual(capture.fwhm, results['fwhm_khz'][method])
+                self.assertEqual(capture.snr_db, results['snr_db'][method])
+                self.assertEqual(capture.fundamental_khz, results['fundamental_khz'][method])
+                self.assertEqual(capture.harmonics, results['harmonics'][method])
+                harmonics = results['harmonics'][method]
+                self.assertEqual(len(harmonics), 1)
+                self.assertEqual(harmonics[0]['order'], 3)
+                self.assertAlmostEqual(harmonics[0]['frequency_khz'], 315)
+                self.assertAlmostEqual(harmonics[0]['amplitude'], 0.2 * scale)
+        self.assertIs(results['average_capture'], results['averaged_captures']['A'])
+        self.assertEqual(results['average_capture'].fwhm, results['fwhm_khz']['A'])
+
+    def test_cancellation_reports_unavailable_width_without_stopping_other_methods(self):
+        time = np.arange(4000) / 1e6
+        voltage = np.cos(2 * np.pi * 105000 * time)
+        self.save_capture('capture_1.csv', voltage, time=time)
+        self.save_capture('capture_2.csv', -voltage, time=time)
+        with patch('main.DataProcessor.snr_calc', return_value=0):
+            results = main.main(self.config)
+        for method in ('A', 'B'):
+            self.assertIsNone(results['fwhm_khz'][method])
+            self.assertIn('zero peak', results['fwhm_errors'][method])
+            self.assertIsNone(results['fundamental_khz'][method])
+            self.assertEqual(results['harmonics'][method], [])
+        for method in ('C', 'D'):
+            self.assertAlmostEqual(results['fwhm_khz'][method], 0.25)
+            self.assertAlmostEqual(results['fundamental_khz'][method], 105)

@@ -76,12 +76,40 @@ with peak signal amplitude divided by RMS spectral noise amplitude. Check
 that the noise band is free of peaks and leakage in measured data. Method D
 uses RMS spectral amplitude, rather than passing squared amplitude to SNR.
 
-`processor.snr_calc()` stores SNR in the attached `Capture.snr_db`;
-`dft()` clears that value when recalculating the FFT. For a spectrum without
+`processor.snr_calc()` stores SNR in the attached `Capture.snr_db` and the
+RMS spectral noise amplitude in `Capture.noise_floor_v` (volts), measured over
+`snr.noise_band_khz`. `dft()` clears both values when recalculating the FFT.
+The noise floor is also stored on each `results["averaged_captures"][method]`. For a spectrum without
 a time-domain capture, use
 `processor.snr_calc(frequency_khz=frequency, spectrum=spectrum)` to return
 SNR without changing an attached capture. Individual captures and the method A
 averaged capture retain their own SNR values.
+
+`main()` also prints and returns `results["fwhm_khz"]`,
+`results["fundamental_khz"]`, and `results["harmonics"]`, each keyed by A-D.
+FWHM measures amplitude relative to zero; method D uses RMS amplitude.
+The width peak and harmonic fundamental are selected within
+`snr.signal_band_khz`. Harmonic significance and matching use
+`harmonic_detection.prominence` and `harmonic_detection.tolerance_khz`.
+A missing fundamental returns `None` and an empty harmonic list. An
+unmeasurable width returns `None`, with a reason in `results["fwhm_errors"]`.
+Returned spectra stay linear, in V or V² as indicated by their keys.
+
+Call `processor.peak_fwhm(band_khz=(100, 110))` to store the width in
+`Capture.fwhm`. Without a band, it measures the strongest peak globally.
+`dft()` clears the stored width. Direct calls raise `ValueError` if the width
+cannot be measured. `processor.harmonic_detection()` returns the fundamental
+frequency in kHz and a list of harmonic orders, frequencies, and amplitudes.
+These are also stored in `Capture.fundamental_khz` and `Capture.harmonics`.
+Before detection, `harmonics` is `None`; after detection with no harmonics, it
+is `[]`. Recalculating the FFT clears both detection fields.
+
+`results["averaged_captures"][method]` retains each method's spectrum and its
+SNR, FWHM, fundamental, and harmonics. Method A is the same object as
+`results["average_capture"]`. B-D use the averaged time waveform as reference;
+their `spectrum` fields hold the respective averaged spectrum (D uses RMS
+amplitude). Calling `dft()` replaces that stored spectrum with the FFT of the
+reference waveform.
 
 ## Run a selected number of captures
 
@@ -151,7 +179,7 @@ The sweep also exports `timing_vs_n.csv`, `timing_vs_n.png`, and
 `results["timing_s"][method]` and individual DFT times in
 `results["capture_dft_times_s"]`. The SNR table also contains timing columns.
 DFT processing includes DC removal, windowing, FFT, normalization and cutoff.
-File reading, acquisition, SNR calculation, validation, printing and plotting
+File reading, acquisition, spectral metric calculation, validation, printing and plotting
 are excluded from the method totals. Individual DFTs are measured once and
 reused, but their full cost is included in each B-D total to compare the cost
 of running each method independently. Do not sum B-D totals to estimate this
