@@ -9,9 +9,9 @@ from scipy.signal import find_peaks
 
 @dataclass
 class Capture:
-    """One measurement: time (s), voltage (V), and its normalized complex FFT."""
-    time_s: np.ndarray
-    voltage_v: np.ndarray
+    """A waveform or averaged spectrum, with time in s and amplitudes in V."""
+    time_s: np.ndarray | None = None
+    voltage_v: np.ndarray | None = None
     frequency_khz: np.ndarray = None
     spectrum: np.ndarray = None
     snr_db: float = None
@@ -19,16 +19,20 @@ class Capture:
     fundamental_khz: float | None = None
     harmonics: list[dict] | None = None
     noise_floor_v: float | None = None
+    amplitude_v: np.ndarray | None = None
+    power_v2: np.ndarray | None = None
 
     def __post_init__(self):
-        self.time_s = np.array(self.time_s, dtype=float, copy=True)
-        self.voltage_v = np.array(self.voltage_v, dtype=float, copy=True)
+        if self.time_s is not None:
+            self.time_s = np.array(self.time_s, dtype=float, copy=True)
+        if self.voltage_v is not None:
+            self.voltage_v = np.array(self.voltage_v, dtype=float, copy=True)
 
 
 class DataProcessor:
     def __init__(self, data=None, *, config):
-        """Process a Capture directly; all record arrays live in data."""
-        self.data = data
+        """Process a Capture with an already validated config; arrays live in data."""
+        self.data = data if data is not None else Capture()
         self.config = config
 
     def dft(self):
@@ -37,13 +41,8 @@ class DataProcessor:
         np.abs(spectrum) gives one-sided peak amplitude in volts; phase is kept.
         No previous result is reused. Raw time and voltage arrays are unchanged.
         """
-        if self.data is None:
+        if self.data is None or self.data.time_s is None or self.data.voltage_v is None:
             raise ValueError("Assign a Capture before calling dft()")
-        self.data.snr_db = None
-        self.data.noise_floor_v = None
-        self.data.fwhm = None
-        self.data.fundamental_khz = None
-        self.data.harmonics = None
         settings = self.config["fft"]
         time_s = self.data.time_s
         voltage_v = self.data.voltage_v
@@ -87,6 +86,7 @@ class DataProcessor:
 
         self.data.frequency_khz = frequency_khz
         self.data.spectrum = spectrum
+        self.data.amplitude_v = np.abs(spectrum)
         return frequency_khz, spectrum
 
     def snr_calc(self, *, frequency_khz=None, spectrum=None):
@@ -130,20 +130,13 @@ class DataProcessor:
                 or not np.isfinite(amplitude).all()):
             raise ValueError("Frequency and spectrum must be matching finite 1D arrays")
 
-        bands = []
         masks = []
         for name, band in (("signal", signal_band_khz), ("noise", noise_band_khz)):
-            bounds = np.asarray(band, dtype=float)
-            if (bounds.shape != (2,) or not np.isfinite(bounds).all()
-                    or not 0 <= bounds[0] < bounds[1]):
-                raise ValueError(f"{name} band must contain finite bounds 0 <= low < high in kHz")
-            mask = (frequency >= bounds[0]) & (frequency <= bounds[1])
+            low, high = band
+            mask = (frequency >= low) & (frequency <= high)
             if not mask.any():
                 raise ValueError(f"{name} band contains no frequency bins")
-            bands.append(bounds)
             masks.append(mask)
-        if max(bands[0][0], bands[1][0]) <= min(bands[0][1], bands[1][1]):
-            raise ValueError("Signal and noise bands must not overlap")
 
         a_peak = amplitude[masks[0]].max()
         noise = amplitude[masks[1]]
@@ -165,139 +158,107 @@ class DataProcessor:
         return snr_db
 
 
-    def _amplitude_spectrum(self):
-        """Validate the attached FFT and return its frequency and magnitude."""
-        if self.data is None:
-            raise ValueError("Assign a Capture and call dft() first")
-        if self.data.frequency_khz is None or self.data.spectrum is None:
-            raise ValueError("Call dft() first")
-        frequency = np.asarray(self.data.frequency_khz)
-        amplitude = np.abs(self.data.spectrum)
-        if (frequency.ndim != 1 or amplitude.ndim != 1
-                or frequency.shape != amplitude.shape or frequency.size < 2
-                or not np.isfinite(frequency).all()
-                or not np.isfinite(amplitude).all()
-                or np.any(np.diff(frequency) <= 0)):
-            raise ValueError("FFT requires matching finite 1D arrays with increasing frequencies")
-        return frequency, amplitude
-
-    @staticmethod
-    def _frequency_band_mask(frequency, band_khz):
-        bounds = np.asarray(band_khz, dtype=float)
-        if (bounds.shape != (2,) or not np.isfinite(bounds).all()
-                or not 0 <= bounds[0] < bounds[1]):
-            raise ValueError("Frequency band must contain finite bounds 0 <= low < high in kHz")
-        return (frequency >= bounds[0]) & (frequency <= bounds[1])
-
     def peak_fwhm(self, *, band_khz=None):
-        """Return and store amplitude FWHM in kHz for the strongest peak.
+        """Return and store amplitude FWHM in kHz for the strongest peak."""
+        self.data.fwhm = None
+        x = np.asarray(self.data.frequency_khz)
+        y = np.abs(self.data.spectrum)
 
-        Optionally select the peak within an inclusive frequency band; crossings
-        use the full spectrum. Half maximum is relative to zero, so subtract any
-        background first. Missing crossings or a zero spectrum raise ValueError.
-        """
-        if self.data is not None:
-            self.data.fwhm = None
-        x, y = self._amplitude_spectrum()
         candidates = np.arange(x.size)
         if band_khz is not None:
-            candidates = candidates[self._frequency_band_mask(x, band_khz)]
-        if candidates.size == 0:
-            raise ValueError("Peak band contains no frequency bins")
+            low, high = band_khz
+            candidates = candidates[(x >= low) & (x <= high)]
+
         peak = candidates[np.argmax(y[candidates])]
-        if y[peak] == 0:
-            raise ValueError("FWHM is undefined for a zero peak")
         half_max = y[peak] / 2
-        left = np.flatnonzero(y[:peak] <= half_max)
-        right = np.flatnonzero(y[peak + 1:] <= half_max)
-        if not left.size or not right.size:
-            raise ValueError("FWHM requires half-maximum crossings on both sides of the peak")
-        i = left[-1]
-        j = peak + 1 + right[0]
 
-        def crossing(a, b):
-            return x[a] + (half_max - y[a]) * (x[b] - x[a]) / (y[b] - y[a])
+        left = np.flatnonzero(y[:peak] <= half_max)[-1]
+        right = peak + np.flatnonzero(y[peak + 1:] <= half_max)[0]
 
-        width = float(crossing(j - 1, j) - crossing(i, i + 1))
-        self.data.fwhm = width
-        return width
+        def crossing(i):
+            return x[i] + (
+                (half_max - y[i])
+                * (x[i + 1] - x[i])
+                / (y[i + 1] - y[i])
+            )
+
+        self.data.fwhm = float(crossing(right) - crossing(left))
+
+        return self.data.fwhm
+
 
     def harmonic_detection(self, prominence=None, tolerance_khz=None):
-        """Return and store (fundamental_khz, harmonics) from FFT magnitudes.
+        """Return and store the fundamental frequency and detected harmonics."""
+        self.data.fundamental_khz = None
+        self.data.harmonics = []
 
-        Choose the strongest significant peak in snr.signal_band_khz as the
-        fundamental. No qualifying peak returns (None, []). Arguments override
-        harmonic_detection settings; absent settings default to 0.1 and 0.5 kHz.
-        Prominence is a fraction of the largest magnitude in the full spectrum.
-        """
-        if self.data is not None:
-            self.data.fundamental_khz = None
-            self.data.harmonics = None
         settings = self.config.get("harmonic_detection", {})
         if prominence is None:
             prominence = settings.get("prominence", 0.1)
         if tolerance_khz is None:
             tolerance_khz = settings.get("tolerance_khz", 0.5)
-        if not np.isfinite(prominence) or not 0 <= prominence <= 1:
-            raise ValueError("prominence must be a finite fraction between 0 and 1")
-        if not np.isfinite(tolerance_khz) or tolerance_khz < 0:
-            raise ValueError("tolerance_khz must be finite and nonnegative")
-        frequencies, amplitude = self._amplitude_spectrum()
-        band = self._frequency_band_mask(
-            frequencies, self.config["snr"]["signal_band_khz"])
-        peaks, _ = find_peaks(amplitude, prominence=prominence * amplitude.max())
-        peaks = peaks[frequencies[peaks] > 0]
-        candidates = peaks[band[peaks]]
+
+        x = np.asarray(self.data.frequency_khz)
+        y = np.abs(self.data.spectrum)
+        low, high = self.config["snr"]["signal_band_khz"]
+
+        peaks, _ = find_peaks(y, prominence=prominence * y.max())
+        peaks = peaks[x[peaks] > 0]
+        candidates = peaks[(x[peaks] >= low) & (x[peaks] <= high)]
+
         if candidates.size == 0:
-            self.data.harmonics = []
             return None, self.data.harmonics
-        fundamental_index = candidates[np.argmax(amplitude[candidates])]
-        fundamental_freq = frequencies[fundamental_index]
-        harmonics = []
+
+        fundamental = float(x[candidates[np.argmax(y[candidates])]])
+
         for index in peaks:
-            freq = frequencies[index]
-            order = int(round(freq / fundamental_freq))
-            if order >= 2 and abs(freq - order * fundamental_freq) <= tolerance_khz:
-                harmonics.append({
+            frequency = float(x[index])
+            order = int(round(frequency / fundamental))
+            if order >= 2 and abs(frequency - order * fundamental) <= tolerance_khz:
+                self.data.harmonics.append({
                     "order": order,
-                    "frequency_khz": float(freq),
-                    "amplitude": float(amplitude[index]),
+                    "frequency_khz": frequency,
+                    "amplitude": float(y[index]),
                 })
-        self.data.fundamental_khz = float(fundamental_freq)
-        self.data.harmonics = harmonics
-        return self.data.fundamental_khz, self.data.harmonics
+
+        self.data.fundamental_khz = fundamental
+        return fundamental, self.data.harmonics
 
     def average_time_domain(self, captures):
-        """A: average capture voltages; call dft() on the result next."""
-
+        """A: store mean voltages and timestamps in data; call dft() next."""
         voltage_matrix = np.stack([
             capture.voltage_v for capture in captures.values()
         ])
-        return voltage_matrix.mean(axis=0)
+        self.data.voltage_v = voltage_matrix.mean(axis=0)
+        self.data.time_s = next(iter(captures.values())).time_s.copy()
 
     def average_complex_spectra(self, captures):
-        """B: average normalized complex FFTs, then take the magnitude."""
-
+        """B: store the mean complex spectrum and its magnitude in data."""
         spectra_matrix = np.stack([
             capture.spectrum for capture in captures.values()
         ])
-
-        spectrum_mean = spectra_matrix.mean(axis=0)
-        amplitude_mean = np.abs(spectrum_mean)
-        return spectrum_mean, amplitude_mean
+        frequency = next(iter(captures.values())).frequency_khz.copy()
+        self.data.frequency_khz = frequency
+        self.data.spectrum = spectra_matrix.mean(axis=0)
+        self.data.amplitude_v = np.abs(self.data.spectrum)
 
     def average_amplitude_spectra(self, captures):
-        """C: take each spectrum's magnitude, then average."""
+        """C: store mean spectral amplitudes in data.spectrum and amplitude_v."""
         spectra_matrix = np.stack([
             capture.spectrum for capture in captures.values()
         ])
-        return np.abs(spectra_matrix).mean(axis=0)
+        frequency = next(iter(captures.values())).frequency_khz.copy()
+        self.data.frequency_khz = frequency
+        self.data.spectrum = np.abs(spectra_matrix).mean(axis=0)
+        self.data.amplitude_v = self.data.spectrum
 
     def average_power_spectra(self, captures):
-        """D: average squared amplitudes (V²) and return RMS amplitude (V)."""
+        """D: store mean squared amplitudes in power_v2 and RMS amplitudes in V."""
         spectra_matrix = np.stack([
             capture.spectrum for capture in captures.values()
         ])
-        power_mean = (np.abs(spectra_matrix) ** 2).mean(axis=0)
-        amplitude_rms = np.sqrt(power_mean)
-        return power_mean, amplitude_rms
+        frequency = next(iter(captures.values())).frequency_khz.copy()
+        self.data.frequency_khz = frequency
+        self.data.power_v2 = (np.abs(spectra_matrix) ** 2).mean(axis=0)
+        self.data.spectrum = np.sqrt(self.data.power_v2)
+        self.data.amplitude_v = self.data.spectrum

@@ -18,8 +18,11 @@ class SavedCaptureWorkflowTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.config = deepcopy(main.DEFAULTS)
         self.config["mode"] = "read"
-        self.config["output"]["directory"] = self.directory.name
+        self.config["I/O"]["read"] = self.directory.name
+        self.config["I/O"]["write_directory"] = str(Path(self.directory.name) / "build")
+        self.config["I/O"]["save_data"] = False
         self.config["plot"]["enabled"] = False
+        self.config["plot"]["save"] = False
         self.config["fft"].update(window="boxcar", padding_factor=1, cutoff_khz=None)
         self.time = np.arange(128) * 1e-6
         self.voltage = 0.3 * np.cos(2 * np.pi * 125000 * self.time)
@@ -37,28 +40,32 @@ class SavedCaptureWorkflowTests(unittest.TestCase):
         with (
             patch("socket.create_connection", side_effect=AssertionError("Unexpected hardware")),
             patch("main.DataProcessor.snr_calc", return_value=0.0),
+            patch("main.DataProcessor.peak_fwhm"),
+            patch("main.fft_agg", wraps=main.fft_agg) as fft,
         ):
             results = main.main(self.config)
-        self.assertEqual(len(results["captures"]), 2)
-        self.assertIsInstance(results["captures"][0], Capture)
-        self.assertIsInstance(results["average_capture"], Capture)
-        index = np.argmin(abs(results["average_capture"].frequency_khz - 125))
-        self.assertAlmostEqual(abs(results["average_capture"].spectrum[index]), 0)
-        self.assertAlmostEqual(results["amplitude_complex_v"][index], 0)
-        self.assertAlmostEqual(results["mean_amplitude_v"][index], 0.3)
-        self.assertAlmostEqual(results["power_mean_v2"][index], 0.09)
-        self.assertAlmostEqual(results["amplitude_rms_v"][index], 0.3)
+        self.assertEqual(len(fft.call_args.args[0]), 2)
+        self.assertIsInstance(results["time"], Capture)
+        index = np.argmin(abs(results["time"].frequency_khz - 125))
+        self.assertAlmostEqual(abs(results["time"].spectrum[index]), 0)
+        self.assertAlmostEqual(results["complex_spectra"].amplitude_v[index], 0)
+        self.assertAlmostEqual(results["amplitude_spectra"].amplitude_v[index], 0.3)
+        self.assertAlmostEqual(results["power_spectra"].power_v2[index], 0.09)
+        self.assertAlmostEqual(results["power_spectra"].amplitude_v[index], 0.3)
         self.assertEqual(before, sorted(Path(self.directory.name).iterdir()))
 
     def test_one_capture_all_amplitude_methods_agree(self):
         self.save_capture("capture_1.csv", self.voltage)
         self.save_capture("capture_2.csv", -self.voltage)
         self.config["averaging"]["N"] = 1
-        result = main.main(self.config)
-        self.assertEqual(len(result["captures"]), 1)
-        amplitude = abs(result["average_capture"].spectrum)
-        for name in ("amplitude_complex_v", "mean_amplitude_v", "amplitude_rms_v"):
-            np.testing.assert_allclose(result[name], amplitude, atol=1e-12)
+        with patch("main.pd.read_csv", wraps=pd.read_csv) as read:
+            result = main.main(self.config)
+        self.assertEqual(read.call_count, 1)
+        amplitude = abs(result["time"].spectrum)
+        self.assertTrue(all(isinstance(capture, Capture) for capture in result.values()))
+        self.assertIs(result["power_spectra"].spectrum, result["power_spectra"].amplitude_v)
+        for capture in result.values():
+            np.testing.assert_allclose(capture.amplitude_v, amplitude, atol=1e-12)
 
     def test_empty_directory(self):
         with self.assertRaisesRegex(ValueError, "No capture"):
@@ -68,7 +75,9 @@ class SavedCaptureWorkflowTests(unittest.TestCase):
         self.config["averaging"]["N"] = None
         self.save_capture("capture_1.csv", self.voltage)
         self.save_capture("capture_2.csv", self.voltage)
-        self.assertEqual(len(main.main(self.config)["captures"]), 2)
+        with patch("main.pd.read_csv", wraps=pd.read_csv) as read:
+            main.main(self.config)
+        self.assertEqual(read.call_count, 2)
 
     def test_rejects_mismatched_time_grids(self):
         self.save_capture("capture_1.csv", self.voltage)
@@ -99,43 +108,51 @@ class SavedCaptureWorkflowTests(unittest.TestCase):
 
     def test_recording_reuses_generator_and_saves_without_overwriting(self):
         self.config["mode"] = "dummy"
-        self.config["output"]["save_data"] = True
+        self.config["I/O"]["save_data"] = True
         self.config["averaging"]["N"] = 2
         self.config["noise"].update(enabled=True, seed=42)
         self.save_capture("capture_1.csv", self.voltage)
         existing = (Path(self.directory.name) / "capture_1.csv").read_bytes()
-        with patch("socket.create_connection", side_effect=AssertionError("Unexpected hardware")):
-            results = main.main(self.config)
-        self.assertFalse(np.array_equal(results["captures"][0].voltage_v,
-                                       results["captures"][1].voltage_v))
+        with (
+            patch("socket.create_connection", side_effect=AssertionError("Unexpected hardware")),
+            patch("main.fft_agg", wraps=main.fft_agg) as fft,
+        ):
+            main.main(self.config)
+        captures = fft.call_args.args[0]
+        self.assertFalse(np.array_equal(captures[0].voltage_v, captures[1].voltage_v))
         self.assertEqual((Path(self.directory.name) / "capture_1.csv").read_bytes(), existing)
-        for index, capture in results["captures"].items():
-            saved = pd.read_csv(Path(self.directory.name) / f"capture_{index + 2}.csv")
-            np.testing.assert_allclose(saved["voltage_v"], capture.voltage_v)
+        archives = list(Path(self.config["I/O"]["write_directory"]).glob("analysis_*.npz"))
+        self.assertEqual(len(archives), 1)
+        self.assertEqual(len(list(Path(self.directory.name).glob("capture_*.csv"))), 1)
+        with np.load(archives[0], allow_pickle=False) as saved:
+            for index, capture in captures.items():
+                np.testing.assert_array_equal(saved[f"captures/{index}/voltage_v"], capture.voltage_v)
 
     def test_hardware_recording_processes_returned_captures_without_saving(self):
         self.config["mode"] = "record"
-        self.config["output"]["save_data"] = False
+        self.config["I/O"]["save_data"] = False
         self.config["averaging"]["N"] = 2
         with (
             patch.object(main.RecordTransient, "upload_signal") as upload,
             patch("main.DataProcessor.snr_calc", return_value=0.0),
+            patch("main.DataProcessor.peak_fwhm"),
             patch.object(main.RecordTransient, "capture_signal",
                          side_effect=[(self.time, self.voltage), (self.time, -self.voltage)]) as capture,
         ):
             results = main.main(self.config)
         self.assertEqual(upload.call_count, 2)
         self.assertEqual(capture.call_count, 2)
-        np.testing.assert_allclose(results["amplitude_complex_v"], 0, atol=1e-12)
+        np.testing.assert_allclose(results["complex_spectra"].amplitude_v, 0, atol=1e-12)
         self.assertEqual(list(Path(self.directory.name).iterdir()), [])
 
-    def test_plot_contains_six_comparison_axes(self):
+    def test_plot_opens_all_enabled_figures(self):
         self.save_capture("capture_1.csv", self.voltage)
         self.config["plot"]["enabled"] = True
-        with patch("main.plt.show") as show:
+        plt.close("all")
+        with patch("src.plot.plt.show") as show:
             main.main(self.config)
         show.assert_called_once()
-        self.assertEqual(len(plt.gcf().axes), 6)
+        self.assertEqual(len(plt.get_fignums()), 11)
         plt.close("all")
 
     def test_all_methods_report_width_and_harmonics_from_linear_amplitudes(self):
@@ -145,25 +162,19 @@ class SavedCaptureWorkflowTests(unittest.TestCase):
                                + 0.2 * np.cos(2 * np.pi * 315000 * time + phase))
             self.save_capture(f'capture_{i + 1}.csv', voltage, time=time)
         results = main.main(self.config)
-        scales = {'A': np.sqrt(5) / 2, 'B': np.sqrt(5) / 2,
-                  'C': 1.5, 'D': np.sqrt(2.5)}
-        self.assertEqual(results['fwhm_errors'], {})
+        scales = {'time': np.sqrt(5) / 2, 'complex_spectra': np.sqrt(5) / 2,
+                  'amplitude_spectra': 1.5, 'power_spectra': np.sqrt(2.5)}
         for method, scale in scales.items():
             with self.subTest(method=method):
-                self.assertAlmostEqual(results['fwhm_khz'][method], 0.25)
-                self.assertAlmostEqual(results['fundamental_khz'][method], 105)
-                capture = results['averaged_captures'][method]
-                self.assertEqual(capture.fwhm, results['fwhm_khz'][method])
-                self.assertEqual(capture.snr_db, results['snr_db'][method])
-                self.assertEqual(capture.fundamental_khz, results['fundamental_khz'][method])
-                self.assertEqual(capture.harmonics, results['harmonics'][method])
-                harmonics = results['harmonics'][method]
+                capture = results[method]
+                self.assertAlmostEqual(capture.fwhm, 0.25)
+                self.assertAlmostEqual(capture.fundamental_khz, 105)
+                self.assertTrue(np.isfinite(capture.snr_db))
+                harmonics = capture.harmonics
                 self.assertEqual(len(harmonics), 1)
                 self.assertEqual(harmonics[0]['order'], 3)
                 self.assertAlmostEqual(harmonics[0]['frequency_khz'], 315)
                 self.assertAlmostEqual(harmonics[0]['amplitude'], 0.2 * scale)
-        self.assertIs(results['average_capture'], results['averaged_captures']['A'])
-        self.assertEqual(results['average_capture'].fwhm, results['fwhm_khz']['A'])
 
     def test_cancellation_reports_unavailable_width_without_stopping_other_methods(self):
         time = np.arange(4000) / 1e6
@@ -172,11 +183,10 @@ class SavedCaptureWorkflowTests(unittest.TestCase):
         self.save_capture('capture_2.csv', -voltage, time=time)
         with patch('main.DataProcessor.snr_calc', return_value=0):
             results = main.main(self.config)
-        for method in ('A', 'B'):
-            self.assertIsNone(results['fwhm_khz'][method])
-            self.assertIn('zero peak', results['fwhm_errors'][method])
-            self.assertIsNone(results['fundamental_khz'][method])
-            self.assertEqual(results['harmonics'][method], [])
-        for method in ('C', 'D'):
-            self.assertAlmostEqual(results['fwhm_khz'][method], 0.25)
-            self.assertAlmostEqual(results['fundamental_khz'][method], 105)
+        for method in ('time', 'complex_spectra'):
+            self.assertIsNone(results[method].fwhm)
+            self.assertIsNone(results[method].fundamental_khz)
+            self.assertEqual(results[method].harmonics, [])
+        for method in ('amplitude_spectra', 'power_spectra'):
+            self.assertAlmostEqual(results[method].fwhm, 0.25)
+            self.assertAlmostEqual(results[method].fundamental_khz, 105)

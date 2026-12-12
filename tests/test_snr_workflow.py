@@ -18,13 +18,15 @@ class AveragingSnrTests(unittest.TestCase):
         config = deepcopy(DEFAULTS)
         config["mode"] = "read"
         config["plot"]["enabled"] = False
+        config["I/O"]["save_data"] = False
         config["averaging"]["N"] = 16
         config["fft"].update(window="boxcar", padding_factor=1, cutoff_khz=None)
         config["snr"].update(signal_band_khz=[100, 110], noise_band_khz=[200, 250])
         time = np.arange(4000) / 1e6
         rng = np.random.default_rng(42)
         with tempfile.TemporaryDirectory() as directory:
-            config["output"]["directory"] = directory
+            config["I/O"]["read"] = directory
+            config["I/O"]["write_directory"] = str(Path(directory) / "build")
             for i in range(16):
                 voltage = 0.3 * np.sin(2 * np.pi * 105000 * time)
                 voltage += rng.normal(0, 0.1, time.size)
@@ -33,33 +35,27 @@ class AveragingSnrTests(unittest.TestCase):
             with patch("socket.create_connection", side_effect=AssertionError("Unexpected hardware")):
                 results = main(config)
 
-        self.assertEqual(set(results["snr_db"]), {"A", "B", "C", "D"})
-        self.assertAlmostEqual(results["snr_db"]["A"], results["snr_db"]["B"], places=10)
-        self.assertEqual(results["average_capture"].snr_db, results["snr_db"]["A"])
-        for capture in results["captures"].values():
+        self.assertEqual(set(results),
+                         {"time", "complex_spectra", "amplitude_spectra", "power_spectra"})
+        self.assertAlmostEqual(results["time"].snr_db, results["complex_spectra"].snr_db, places=10)
+        for capture in results.values():
             self.assertTrue(np.isfinite(capture.snr_db))
             mask = (capture.frequency_khz >= 200) & (capture.frequency_khz <= 250)
             self.assertAlmostEqual(capture.noise_floor_v,
                                    np.sqrt(np.mean(np.abs(capture.spectrum[mask]) ** 2)))
 
-        frequency = results["average_capture"].frequency_khz
+        frequency = results["time"].frequency_khz
         signal = (frequency >= 100) & (frequency <= 110)
         noise = (frequency >= 200) & (frequency <= 250)
-        spectra = {
-            "A": results["average_capture"].spectrum,
-            "B": results["spectrum_complex"],
-            "C": results["mean_amplitude_v"],
-            "D": np.sqrt(results["power_mean_v2"]),
-        }
-        for method, spectrum in spectra.items():
-            amplitude = np.abs(spectrum)
+        for capture in results.values():
+            amplitude = np.abs(capture.spectrum)
             expected = 20 * np.log10(amplitude[signal].max()
                                      / np.sqrt(np.mean(amplitude[noise] ** 2)))
-            self.assertAlmostEqual(results["snr_db"][method], expected)
-            self.assertAlmostEqual(results["averaged_captures"][method].noise_floor_v,
+            self.assertAlmostEqual(capture.snr_db, expected)
+            self.assertAlmostEqual(capture.noise_floor_v,
                                    np.sqrt(np.mean(amplitude[noise] ** 2)))
-        self.assertGreater(results["snr_db"]["A"], results["snr_db"]["C"])
-        self.assertGreater(results["snr_db"]["A"], results["snr_db"]["D"])
+        self.assertGreater(results["time"].snr_db, results["amplitude_spectra"].snr_db)
+        self.assertGreater(results["time"].snr_db, results["power_spectra"].snr_db)
 
     def test_timing_charges_individual_dfts_to_each_spectral_method(self):
         import main as workflow

@@ -1,6 +1,7 @@
-"""Plot cumulative A-D spectral SNR using saved captures from output.directory."""
+"""Plot cumulative A-D spectral SNR using saved captures from I/O.read."""
 
 from copy import deepcopy
+from collections.abc import Mapping
 import json
 from pathlib import Path
 
@@ -8,8 +9,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from main import analyze_captures, main, saved_capture_paths
-from src.config import DEFAULTS
+from main import _run, analyze_captures, saved_capture_paths
+from src.config import DEFAULTS, validate_config
 
 
 N_VALUES = (1, 4, 16, 64, 128)
@@ -23,7 +24,12 @@ def run_snr_sweep(config=DEFAULTS):
     filename order. FFT and SNR settings are unchanged across comparisons.
     """
     config = deepcopy(config)
-    directory = Path(config["output"]["directory"])
+    if isinstance(config, Mapping):
+        config["mode"] = "read"
+        if isinstance(config.get("averaging"), Mapping):
+            config["averaging"]["N"] = N_VALUES[-1]
+    validate_config(config)
+    directory = Path(config["I/O"]["read"])
     paths = saved_capture_paths(directory)
     if len(paths) < N_VALUES[-1]:
         raise ValueError(
@@ -31,11 +37,9 @@ def run_snr_sweep(config=DEFAULTS):
         )
     paths = paths[:N_VALUES[-1]]
     show = config["plot"]["enabled"]
-    config["mode"] = "read"
-    config["averaging"]["N"] = N_VALUES[-1]
     config["plot"]["enabled"] = False
 
-    full_results = main(config)
+    full_results = _run(config)
     captures = full_results["captures"]
     rows = []
     timing_rows = []
@@ -61,8 +65,8 @@ def run_snr_sweep(config=DEFAULTS):
     for method in "ABCD":
         table[f"improvement_{method}_db"] = table[f"snr_{method}_db"] - table[f"snr_{method}_db"].iloc[0]
 
-    destination = directory / "snr_sweep"
-    destination.mkdir(exist_ok=True)
+    destination = Path(config["I/O"]["write_directory"]) / "snr_sweep"
+    destination.mkdir(parents=True, exist_ok=True)
     table.to_csv(destination / "snr_vs_n.csv", index=False)
     timing_table = pd.DataFrame(timing_rows)
     timing_table.to_csv(destination / "timing_vs_n.csv", index=False)

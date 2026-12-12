@@ -1,6 +1,6 @@
 # Units are seconds, volts, Hz, and samples unless a key says otherwise.
 # Edit this file, then run: uv run python main.py
-# Relative output paths are resolved against the process working directory.
+# Relative I/O paths are resolved against the process working directory.
 mode: read # record: hardware acquisition; dummy: local generation; read: saved CSVs
 
 connection:
@@ -37,15 +37,32 @@ acquisition:
   poll_interval_s: 0.01
   read_block_samples: 8192
 
-output:
-  save_data: false
-  directory: outputs/noise
+I/O:
+  save_data: true # save captures, analysis results, and config in a compressed NPZ
+  read: outputs/noise
+  write_directory: outputs/build
 
 plot:
-  enabled: true
+  enabled: true # master switch for all plots
+  show: true # open figure windows
+  save: true # PNGs under I/O.write_directory/plots_<n>
   figsize: [10, 4]
   linewidth: 0.7
   grid_alpha: 0.3
+
+  single_signal: true # first capture in the time domain
+  average_signal: true # time-domain average
+  single_vs_average: true # time-domain overlay
+
+  method_a: true # FFT of the time-domain average, amplitude in V
+  method_b: true # complex-spectrum average, amplitude in V
+  method_c: true # amplitude-spectrum average, amplitude in V
+  method_d: true # mean squared amplitude in V²
+
+  method_a_log: true # logarithmic y-axis, frequency axis stays linear
+  method_b_log: true
+  method_c_log: true
+  method_d_log: true
 
 # Settings for DataProcessor(capture, config=config), shared by all three modes.
 fft:
@@ -66,9 +83,11 @@ harmonic_detection:
 
 averaging:
   N: 128 # number of captures to average (None means all)
-  method: complex # 'complex', 'amplitude', or 'power'
-  normalize: true # normalize each capture's spectrum before averaging
-  rms: false # compute the RMS of the amplitude spectra instead of the mean
+  methods: # Comment out an entry to skip it; use [] to skip all averaging
+    - time # Method A
+    - complex_spectra # Method B
+    - amplitude_spectra # Method C
+    - power_spectra # Method D
 
 decay:
   expected_frequency_hz: 100000

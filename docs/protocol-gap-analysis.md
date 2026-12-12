@@ -20,14 +20,14 @@ The active entry point is [main.py](../main.py), using [config.yaml](../config.y
 | --- | --- |
 | `mode: record` | Record `averaging.N` hardware acquisitions using one `RecordTransient` instance, optionally save each CSV, then process A-D. |
 | `mode: dummy` | Prepare a fresh generated waveform for every repetition and process it locally without sockets. These are simulated generator samples, not ADC acquisitions. |
-| `mode: read` | Read lexicographically sorted `capture_*.csv` files from `output.directory`; select at most N, or all if N is null. This is the checked-in mode. |
+| `mode: read` | Read numerically sorted `capture_*.csv` files from `I/O.read`; select at most N, or all if N is null. This is the checked-in mode. |
 | `averaging.N: 128` | Current repetition count; code uses N for the protocol's M. In the protocol, `Ng` is generator sample count and `Ns` is acquired record length. |
 | `noise.enabled: true`, `noise.snr_db: 20.0`, `noise.seed: null` | Add fresh Gaussian noise per preparation. The checked-in run has no reproducible fixed seed. |
-| `output.save_data: true`, `output.directory: outputs/noise` | Recording saves individual time/voltage CSVs with unused numeric filenames. Relative paths resolve from the process working directory, not from the YAML file location. |
+| `I/O.save_data: true`, `I/O.write_directory: outputs/build` | Save the captures, analysis results, and config in a numbered compressed NPZ archive. Input CSVs under `I/O.read` stay unchanged. Relative paths resolve from the process working directory, not from the YAML file location. |
 | `fft.window: blackmanharris`, `fft.padding_factor: 8`, `fft.cutoff_khz: null` | All spectra share mean removal, window gain, padding, and the full positive-frequency range. Padding refines displayed bins without improving physical resolution (§6, pp. 4-5). |
 | `plot.enabled: false` | Comparison figure is available but disabled by default. |
 
-`averaging.method`, `averaging.normalize`, and `averaging.rms` are not consulted by the active workflow: it always computes all four methods using normalized complex spectra. The mode setting is now a single string (`record`, `dummy`, or `read`); README and config comments describe all three paths.
+`averaging.N` selects the capture count, and `averaging.methods` selects the averaging methods to compute using normalized complex spectra. Result plots require both a selected method and its plot switch. The mode setting is a single string (`record`, `dummy`, or `read`); README and config comments describe all three paths.
 
 ## What is already implemented
 

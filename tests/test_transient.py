@@ -44,14 +44,13 @@ class TransientTests(unittest.TestCase):
         self.assertIsNone(experiment.generated_samples)
         self.assertIsNone(experiment.voltage_v)
 
-    def test_run_rejects_read_and_invalid_modes_before_preparation(self):
-        for mode in ("read", "unknown", {"dummy": True}):
-            self.config["mode"] = mode
-            experiment = RecordTransient(self.config)
-            with self.subTest(mode=mode), patch.object(experiment, "prepare_signal") as prepare:
-                with self.assertRaises(ValueError):
-                    experiment.run()
-                prepare.assert_not_called()
+    def test_run_rejects_read_before_preparation(self):
+        self.config["mode"] = "read"
+        experiment = RecordTransient(self.config)
+        with patch.object(experiment, "prepare_signal") as prepare:
+            with self.assertRaises(ValueError):
+                experiment.run()
+            prepare.assert_not_called()
 
     def test_dummy_waveform_units_and_debug_scaling(self):
         for debug in (False, True):
@@ -134,14 +133,10 @@ class TransientTests(unittest.TestCase):
         finally:
             plt.close(fig)
 
-    def test_square_control_and_invalid_duration(self):
+    def test_square_control(self):
         experiment = RecordTransient(self.config)
         times, samples = experiment.generate_square(0.002, 0.004, 1, 0)
         np.testing.assert_array_equal(samples, ((times >= 0.002) & (times < 0.006)).astype(float))
-        with self.assertRaises(ValueError):
-            experiment.validate_duration(0)
-        with self.assertRaises(ValueError):
-            experiment.validate_duration(0.011)
 
     def test_noise_snr_and_invalid_noise_inputs(self):
         experiment = RecordTransient(self.config, rng=np.random.default_rng(42))

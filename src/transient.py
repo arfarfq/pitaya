@@ -14,22 +14,18 @@ import time
 import numpy as np
 import matplotlib.pyplot as plt
 
-from src.config import validate_mode
-
 
 class RecordTransient:
     """Manage preparation, upload and capture of one transient experiment."""
 
     def __init__(self, config, rng=None):
-        """Keep an independent configuration and random generator; perform no I/O."""
+        """Copy an already validated config and create a generator without I/O."""
         # Later edits to the caller's dictionary must not change this experiment.
         self.config = deepcopy(config)
         # Reuse this generator so successive runs get fresh, reproducible noise.
         self.rng = rng if rng is not None else np.random.default_rng(config["noise"]["seed"])
         waveform = self.config["waveform"]
         self.factor = waveform["debug_time_factor"] if waveform["one_second"] else 1
-        if not math.isfinite(self.factor) or self.factor <= 0:
-            raise ValueError("debug_time_factor must be finite and positive")
         self.duration_s = waveform["duration_s"] * self.factor
         # Keep normalized generator samples separate from physical voltages.
         self.generated_time_s = None
@@ -38,16 +34,6 @@ class RecordTransient:
         self.voltage_v = None
 
     # Waveform preparation.
-
-    def validate_duration(self, duration_s):
-        """Check the duration against configured protocol/debug limits."""
-        if not math.isfinite(duration_s) or duration_s <= 0:
-            raise ValueError("duration_s must be finite and positive")
-        waveform = self.config["waveform"]
-        lower = waveform["min_duration_s"] * self.factor
-        upper = waveform["max_duration_s"] * self.factor
-        if not lower <= duration_s <= upper:
-            raise ValueError(f"duration_s must be between {lower:g} and {upper:g}")
 
     def generate_triangle(self):
         """Return time samples and a normalized exponentially decaying triangle."""
@@ -59,13 +45,6 @@ class RecordTransient:
         # Stretching time and reducing frequency together preserves cycle count.
         fundamental_hz = waveform["fundamental_hz"] / self.factor
         waveform_samples = waveform["samples"]
-        self.validate_duration(duration_s)
-        if not math.isfinite(tau_s) or tau_s <= 0:
-            raise ValueError("tau_s must be finite and positive")
-        if not math.isfinite(phase_rad):
-            raise ValueError("phase_rad must be finite")
-        if not math.isfinite(fundamental_hz) or fundamental_hz <= 0:
-            raise ValueError("fundamental_hz must be finite and positive")
         # Exclude the endpoint: the uploaded buffer represents exactly one period.
         time_s = np.arange(waveform_samples) * (duration_s / waveform_samples)
         # arcsin(sin(...)) produces a triangle; 2/pi gives unit peak amplitude.
@@ -77,7 +56,6 @@ class RecordTransient:
 
     def generate_square(self, start_s, width_s, high, low):
         """Return a control pulse with explicit timing (seconds) and normalized levels."""
-        self.validate_duration(self.duration_s)
         duration_s = self.duration_s
         waveform_samples = self.config["waveform"]["samples"]
         if not math.isfinite(start_s) or not 0 <= start_s < duration_s:
@@ -94,17 +72,10 @@ class RecordTransient:
 
     def generate_sine(self):
         """Return a normalized sine wave with explicit frequency (Hz) and phase (radians)."""
-        self.validate_duration(self.duration_s)
-        
         duration_s = self.duration_s
         waveform_samples = self.config["waveform"]["samples"]
         frequency_hz = self.config["waveform"]["sine_frequency_hz"]
         phase_rad = self.config["waveform"]["phase_rad"]
-
-        if not math.isfinite(frequency_hz) or frequency_hz <= 0:
-            raise ValueError("frequency_hz must be finite and positive")
-        if not math.isfinite(phase_rad):
-            raise ValueError("phase_rad must be finite")
 
         time_s = np.arange(waveform_samples) * (duration_s / waveform_samples)
         sine = np.sin(2 * np.pi * frequency_hz * time_s + phase_rad)
@@ -122,16 +93,10 @@ class RecordTransient:
             raise ValueError("samples must be a nonempty, finite one-dimensional array")
         if np.any(np.abs(samples) > 1):
             raise ValueError("noiseless samples must be within [-1, 1]")
-        if not math.isfinite(snr_db):
-            raise ValueError("snr_db must be finite")
-        
         # SNR = 20*log10(signal_RMS/noise_RMS); zero-mean noise has RMS = sigma.
         with np.errstate(over="ignore", under="ignore", invalid="ignore"):
             sigma = np.sqrt(np.mean(samples ** 2)) * np.power(10.0, -snr_db / 20)
 
-        if not math.isfinite(headroom_sigma) or headroom_sigma <= 0:
-            raise ValueError("headroom_sigma must be finite and positive")
-        
         # Use a fixed scale for this waveform/SNR, not each realization's maximum.
         scale = 1.0 + headroom_sigma * sigma
 
@@ -149,8 +114,6 @@ class RecordTransient:
 
     def prepare_signal(self):
         """Store and return (generated_time_s, normalized_samples), without I/O."""
-        if self.config["waveform"]["samples"] != 16_384:
-            raise ValueError("The standard hardware waveform buffer requires 16384 samples")
         # A new preparation invalidates data from the previous run.
         self.generated_time_s = self.generated_samples = None
         self.time_s = self.voltage_v = None
@@ -174,11 +137,8 @@ class RecordTransient:
         socket_timeout_s = connection["socket_timeout_s"]
         duration_s = self.duration_s
         amplitude_v = self.config["waveform"]["amplitude_v"]
-        self.validate_duration(duration_s)
 
         samples = np.asarray(samples, dtype=float)
-        if not math.isfinite(amplitude_v) or not 0 < amplitude_v <= 1:
-            raise ValueError("amplitude_v must be greater than 0 and at most 1 V")
         # The standard arbitrary waveform buffer has a fixed hardware length.
         if samples.shape != (16_384,) or not np.isfinite(samples).all():
             raise ValueError("samples must contain 16384 finite values")
@@ -219,7 +179,6 @@ class RecordTransient:
     def capture_signal(self):
         """Arm IN1, trigger OUT1, wait and read; disable acquisition/output even on failure."""
         self.time_s = self.voltage_v = None
-        self.validate_duration(self.duration_s)
         connection = self.config["connection"]
         capture = self.config["acquisition"]
         host, port = connection["host"], connection["port"]
@@ -233,13 +192,6 @@ class RecordTransient:
         capture_timeout_s = capture["capture_timeout_s"]
         poll_interval_s = capture["poll_interval_s"]
         read_block_samples = capture["read_block_samples"]
-        if not host:
-            raise ValueError("host is required for hardware acquisition")
-
-        if not all(math.isfinite(value) and value >= 0 for value in (pre_trigger_s, post_trigger_s)):
-            raise ValueError("trigger margins must be finite and nonnegative")
-        if adc_rate_hz <= 0 or decimation <= 0 or read_block_samples <= 0:
-            raise ValueError("sampling rate, decimation and read block size must be positive")
         fs_hz = adc_rate_hz / decimation
 
         # Round up so requested margins are covered on the actual ADC sample grid.
@@ -360,13 +312,10 @@ class RecordTransient:
         Saving and plotting are separate explicit actions. Repeated calls use
         fresh noise from the same random generator.
         """
-        mode = validate_mode(self.config["mode"])
+        mode = self.config["mode"]
         if mode == "read":
             raise ValueError("RecordTransient.run() requires mode 'record' or 'dummy'; use main() to read files")
         amplitude_v = self.config["waveform"]["amplitude_v"]
-        if not math.isfinite(amplitude_v) or not 0 < amplitude_v <= 1:
-            raise ValueError("amplitude_v must be greater than 0 and at most 1 V")
-        
         times, samples = self.prepare_signal()
 
         if mode == "dummy":

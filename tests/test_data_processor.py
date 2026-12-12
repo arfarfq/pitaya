@@ -121,16 +121,87 @@ class DataProcessorTests(unittest.TestCase):
             processor = DataProcessor(Capture(self.x, voltage), config=self.config)
             processor.dft()
             captures[i] = processor.data
-        averaged = processor.average_time_domain(captures)
-        _, spectrum_a = DataProcessor(Capture(self.x, averaged), config=self.config).dft()
-        spectrum_b, amplitude_b = processor.average_complex_spectra(captures)
-        amplitude_c = processor.average_amplitude_spectra(captures)
-        power_d, rms_d = processor.average_power_spectra(captures)
+        processor = DataProcessor(config=self.config)
+        self.assertIsNone(processor.average_time_domain(captures))
+        _, spectrum_a = processor.dft()
+        self.assertIsNone(processor.average_complex_spectra(captures))
+        spectrum_b, amplitude_b = processor.data.spectrum, processor.data.amplitude_v
+        self.assertIsNone(processor.average_amplitude_spectra(captures))
+        amplitude_c = processor.data.amplitude_v
+        self.assertIsNone(processor.average_power_spectra(captures))
+        power_d, rms_d = processor.data.power_v2, processor.data.amplitude_v
         np.testing.assert_allclose(spectrum_a, spectrum_b, atol=1e-12)
         self.assertAlmostEqual(amplitude_b[16], 0)
         self.assertAlmostEqual(amplitude_c[16], 0.3)
         self.assertAlmostEqual(power_d[16], 0.09)
         self.assertAlmostEqual(rms_d[16], 0.3)
+
+    def test_spectral_averages_store_results_on_the_attached_capture(self):
+        frequency = np.array([0, 105, 210])
+        spectrum = np.array([0, 2, 1], dtype=complex)
+        captures = {
+            "first": Capture(self.x, self.y, frequency_khz=frequency, spectrum=spectrum),
+            "second": Capture(self.x, 3 * self.y, frequency_khz=frequency.copy(),
+                              spectrum=3j * spectrum),
+        }
+        expected = {
+            "average_complex_spectra": (1 + 3j) / 2 * spectrum,
+            "average_amplitude_spectra": 2 * abs(spectrum),
+            "average_power_spectra": np.sqrt(5) * abs(spectrum),
+        }
+        for method, expected_spectrum in expected.items():
+            output = Capture()
+            processor = DataProcessor(output, config=self.config)
+            with self.subTest(method=method):
+                self.assertIsNone(getattr(processor, method)(captures))
+                self.assertIs(processor.data, output)
+                np.testing.assert_allclose(output.spectrum, expected_spectrum)
+                np.testing.assert_allclose(output.amplitude_v, abs(expected_spectrum))
+                np.testing.assert_array_equal(output.frequency_khz, frequency)
+                self.assertFalse(np.shares_memory(output.frequency_khz, frequency))
+                if method == "average_power_spectra":
+                    np.testing.assert_allclose(output.power_v2, 5 * abs(spectrum) ** 2)
+                else:
+                    self.assertIsNone(output.power_v2)
+                for field in ("snr_db", "noise_floor_v", "fwhm", "fundamental_khz", "harmonics"):
+                    self.assertIsNone(getattr(output, field))
+        np.testing.assert_array_equal(captures["first"].spectrum, spectrum)
+        np.testing.assert_array_equal(captures["second"].spectrum, 3j * spectrum)
+        np.testing.assert_array_equal(captures["first"].voltage_v, self.y)
+        np.testing.assert_array_equal(captures["second"].voltage_v, 3 * self.y)
+
+    def test_time_average_stores_waveform_in_fresh_capture(self):
+        output = Capture()
+        processor = DataProcessor(output, config=self.config)
+        captures = {"first": Capture(self.x, self.y), "second": Capture(self.x, 3 * self.y)}
+        self.assertIsNone(processor.average_time_domain(captures))
+        self.assertIs(processor.data, output)
+        np.testing.assert_allclose(output.voltage_v, 2 * self.y)
+        np.testing.assert_array_equal(output.time_s, self.x)
+        self.assertFalse(np.shares_memory(output.time_s, captures["first"].time_s))
+        for field in ("frequency_khz", "spectrum", "amplitude_v", "power_v2", "snr_db", "fwhm"):
+            self.assertIsNone(getattr(output, field))
+        processor.dft()
+        self.assertAlmostEqual(output.amplitude_v.max(), 0.6)
+        np.testing.assert_array_equal(captures["first"].voltage_v, self.y)
+
+    def test_new_processors_have_independent_output_captures(self):
+        capture = Capture(self.x, self.y)
+        DataProcessor(capture, config=self.config).dft()
+        processor = DataProcessor(config=self.config)
+        captures = {0: capture}
+        processor.average_power_spectra(captures)
+        self.assertIsNotNone(processor.data.power_v2)
+        processor.snr_calc()
+        complex_processor = DataProcessor(config=self.config)
+        self.assertIsNot(complex_processor.data, processor.data)
+        complex_processor.average_complex_spectra(captures)
+        self.assertIsNone(complex_processor.data.power_v2)
+        self.assertIsNone(complex_processor.data.snr_db)
+        self.assertIsNotNone(processor.data.power_v2)
+        self.assertIsNotNone(processor.data.snr_db)
+        np.testing.assert_allclose(complex_processor.data.amplitude_v,
+                                   abs(complex_processor.data.spectrum))
 
     def test_snr_uses_selected_peak_and_noise_rms(self):
         capture = Capture(self.x, self.y)
@@ -142,15 +213,13 @@ class DataProcessorTests(unittest.TestCase):
                                20 * np.log10(10 / np.sqrt(5)))
         self.assertAlmostEqual(capture.noise_floor_v, np.sqrt(5))
 
-    def test_snr_requires_fft_and_valid_separate_populated_bands(self):
+    def test_snr_requires_fft_and_populated_bands(self):
         processor = DataProcessor(Capture(self.x, self.y), config=self.config)
         with self.assertRaisesRegex(ValueError, "Call dft"):
             processor.snr_calc()
         processor.dft()
         for signal_band, noise_band in (
-            ((130, 120), (200, 250)), ((-1, 130), (200, 250)),
-            ((120, np.nan), (200, 250)), ((120,), (200, 250)),
-            ((120, 130), (125, 250)), ((120, 130), (600, 700)),
+            ((120, 130), (600, 700)),
             ((120, 121), (200, 250)),
         ):
             with self.subTest(signal=signal_band, noise=noise_band):
@@ -191,7 +260,7 @@ class DataProcessorTests(unittest.TestCase):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 processor.snr_calc(**kwargs)
 
-    def test_snr_stores_infinities_and_dft_clears_previous_result(self):
+    def test_snr_stores_infinities_and_fresh_capture_has_no_snr(self):
         capture = Capture(self.x, self.y)
         capture.frequency_khz = np.array([105, 200, 210])
         processor = DataProcessor(capture, config=self.config)
@@ -199,9 +268,10 @@ class DataProcessorTests(unittest.TestCase):
             capture.spectrum = np.array(values)
             self.assertEqual(processor.snr_calc(), expected)
             self.assertEqual(capture.snr_db, expected)
-        processor.dft()
-        self.assertIsNone(capture.snr_db)
-        self.assertIsNone(capture.noise_floor_v)
+        fresh = DataProcessor(Capture(self.x, self.y), config=self.config)
+        fresh.dft()
+        self.assertIsNone(fresh.data.snr_db)
+        self.assertIsNone(fresh.data.noise_floor_v)
 
 
 class PeakAnalysisTests(unittest.TestCase):
@@ -239,12 +309,14 @@ class PeakAnalysisTests(unittest.TestCase):
                     self.processor.peak_fwhm()
                 self.assertIsNone(self.capture.fwhm)
 
-    def test_width_is_a_dataclass_field_and_fft_invalidates_it(self):
+    def test_width_is_a_dataclass_field_and_starts_unset_on_fresh_capture(self):
         from dataclasses import fields
         self.assertIn('fwhm', [field.name for field in fields(Capture)])
         self.capture.fwhm = 42
-        self.processor.dft()
-        self.assertIsNone(self.capture.fwhm)
+        fresh = DataProcessor(Capture([0, 1], [0, 0]), config=self.config)
+        fresh.dft()
+        self.assertIsNone(fresh.data.fwhm)
+        self.assertEqual(self.capture.fwhm, 42)
 
     def test_harmonics_use_signal_band_and_magnitudes(self):
         self.spectrum([0, 10, 20, 100, 105, 110, 200, 210, 220, 310, 315, 320],
@@ -313,9 +385,10 @@ class PeakAnalysisTests(unittest.TestCase):
         self.assertIsNone(self.capture.fundamental_khz)
         self.assertEqual(self.capture.harmonics, [])
 
-        self.processor.dft()
-        self.assertIsNone(self.capture.fundamental_khz)
-        self.assertIsNone(self.capture.harmonics)
+        fresh = DataProcessor(Capture([0, 1], [0, 0]), config=self.config)
+        fresh.dft()
+        self.assertIsNone(fresh.data.fundamental_khz)
+        self.assertIsNone(fresh.data.harmonics)
 
     def test_failed_detection_clears_previous_result(self):
         self.spectrum([100, 105, 110], [0, 1, 0])
