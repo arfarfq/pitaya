@@ -33,6 +33,32 @@ averaging:
     - power_spectra
 ```
 
+Enable `averaging.snr_sweep` to compare cumulative prefixes of the loaded or
+recorded captures. `averaging.M` specifies the positive, unique capture counts.
+`plot.snr_plot` enables a single-axis SNR comparison of every selected averaging
+method; it is independent of the individual A–D spectrum plot switches:
+
+```yaml
+averaging:
+  N: 128
+  snr_sweep: true
+  M: [1, 4, 16, 64, 128]
+  methods: [time, complex_spectra, amplitude_spectra, power_spectra]
+
+plot:
+  snr_plot: true
+```
+
+These are additions to the full config. Run the sweep with `python main.py`.
+`M` cannot exceed `N` when sweeping is enabled; with `N: null`, the loaded file
+count must cover the largest value in `M`. Individual FFTs are computed once.
+Normal exports and spectrum plots still use all loaded captures, and their
+analysis is reused when the sweep reaches that same count. The SNR comparison
+uses a base-2 logarithmic capture-count axis and a linear SNR axis in dB. It
+obeys `plot.enabled`, `plot.show`, and `plot.save`, and saves as `snr_plot.png`
+in the shared run directory. Both `averaging.snr_sweep` and `plot.snr_plot`
+must be true for this figure to be produced.
+
 `main(config)` validates the entire config once, after your overrides and before
 reading captures or contacting hardware. Invalid settings are reported together
 in one `ValueError`, with paths such as `fft.padding_factor`. Validation covers
@@ -152,12 +178,12 @@ to complete.
 
 Time-domain arrays are stored on `results["time"]`. The other three results
 contain their averaged spectra and metrics. Plotting also takes the original
-captures: `plot_results(results, captures, write_directory, config)`. Returning results keeps them in
+captures: `plot_results(results, captures, run_directory, config)`. Returning results keeps them in
 memory; `main()` also exports them when `I/O.save_data` is enabled.
 
 ## Choose result plots
 
-Each of the eleven plots in `src/plot.py` has its own boolean switch in `config.yaml`:
+Each waveform, spectrum, and SNR plot in `src/plot.py` has its own boolean switch in `config.yaml`:
 
 ```yaml
 plot:
@@ -167,6 +193,7 @@ plot:
   figsize: [10, 4]
   linewidth: 0.7
   grid_alpha: 0.3
+  snr_plot: true
   single_signal: true
   average_signal: true
   single_vs_average: true
@@ -199,16 +226,22 @@ selecting only `complex_spectra` skips all time-average and A/C/D plots, even
 when their plot switches are `true`.
 
 The A–C plots show spectral amplitudes in V. D shows the mean squared amplitude
-from `power_v2` in V². The `_log` plots use logarithmic y-axes and linear frequency
-axes in kHz; they retain the same physical units. Nonpositive values are masked,
-and an entirely zero spectrum is labelled as having no positive values to display.
+from `power_v2` in V². The `_log` switches produce dB plots relative to a fixed
+1 V peak reference: A–C use `20*log10(amplitude / 1 V peak)`, and D uses
+`10*log10(power_v2 / (1 V peak)²)`, equivalently the dB level of its RMS amplitude.
+Both axes are linear after conversion; frequency remains in kHz. All four dB
+plots are labelled `Level (dB re 1 V peak)`, preserving the FFT's peak-amplitude
+convention. Plots are not individually peak-normalized. Nonpositive or nonfinite
+values are masked; an entirely zero spectrum is labelled as having no positive
+finite values to display. Conversion affects only the plot: NPZ arrays, CSV
+metrics, and linear plots retain their original values and units.
 
 `plot.show` opens the enabled figures in one call. `plot.save` writes each enabled
-figure as a PNG under `I/O.write_directory/plots_1/`, then `plots_2/`, etc., preserving
-previous plots. Saving happens before displaying the windows. Use `show: false`
+figure as a PNG directly in the current `I/O.write_directory/run<i>/` folder,
+beside the NPZ, CSV, and config snapshot. Saving happens before displaying the windows. Use `show: false`
 and `save: true` to save without opening windows. PNG saving is independent of
 the NPZ switch `I/O.save_data`. `enabled: false` disables all plot creation, saving,
-and display; selecting no individual plots also produces no files or windows.
+and display; selecting no individual plots produces no PNGs or windows.
 
 `plot_results()` returns a dictionary of the generated Matplotlib figures, keyed
 by their switch names. When `show` is false, figures are closed after saving and
@@ -216,9 +249,36 @@ remain available through the returned figure objects.
 
 ## Save captures and results
 
-Set `I/O.save_data: true` to write `analysis_1.npz`, `analysis_2.npz`, etc.
-under `I/O.write_directory`. Each run uses the next available filename and saves
-before opening the plot. A single compressed NPZ contains:
+Each saved run reserves a new `run1/`, `run2/`, etc. under `I/O.write_directory`.
+Earlier runs and older standalone archives are left unchanged. With NPZ and plot
+saving enabled, the layout is:
+
+```text
+outputs/build/run1/
+  analysis.npz
+  results.csv
+  config.yaml
+  single_signal.png
+  method_a.png
+  ... other selected PNGs
+```
+
+`I/O.save_data` controls whether `analysis.npz` is included. `plot.enabled` and
+`plot.save` control PNG saving. Whenever either output is requested, the run also
+includes `results.csv` and `config.yaml`. If both saving options are off, no run
+folder is created. All saving happens before the plot windows open.
+
+`results.csv` contains one row per selected averaging method, with `method`,
+`n_captures`, `snr_db`, `noise_floor_v`, `fwhm_khz`, `fundamental_khz`,
+`harmonic_count`, and `harmonics`. The last column is a JSON list containing every
+harmonic's order, frequency in kHz, and amplitude in V. `null` means harmonics were
+not computed; `[]` means no harmonics were detected. Unset scalar metrics are blank.
+The CSV contains no waveform or spectrum arrays. If no averaging methods were
+selected, the CSV contains its header only.
+
+`config.yaml` is a YAML snapshot of the effective settings used by the run,
+including programmatic overrides. It preserves settings rather than the original
+file's comments. The same settings are embedded in the NPZ. A compressed NPZ contains:
 
 - Every original capture's waveform, FFT, amplitudes, and any stored metrics.
 - The selected averaged result captures, including complex spectra, SNR, noise
@@ -233,15 +293,18 @@ and listed in `none_fields`. An empty harmonic list is saved as an empty
 structured array, with `order`, `frequency_khz`, and `amplitude` columns.
 Complex arrays, NaN, and infinite metrics retain their NumPy values.
 
-You can also call the save function directly; it returns the archive path:
+You can also call the save function directly; it returns the new run directory.
+Passing that directory to `plot_results()` saves the PNGs alongside the data:
 
 ```python
 from src.save_data import save_data
+from src.plot import plot_results
 import json
 import numpy as np
 
-path = save_data(results, captures, config["I/O"]["write_directory"], config=config)
-with np.load(path, allow_pickle=False) as saved:
+run_directory = save_data(results, captures, config["I/O"]["write_directory"], config=config)
+plot_results(results, captures, run_directory, config)
+with np.load(run_directory / "analysis.npz", allow_pickle=False) as saved:
     voltage_v = saved["captures/0/voltage_v"]
     spectrum_b = saved["results/complex_spectra/spectrum"]
     snr_a_db = saved["results/time/snr_db"].item()
@@ -251,7 +314,9 @@ with np.load(path, allow_pickle=False) as saved:
 ```
 
 The NPZ format uses NumPy's existing dependency and loads without pickle.
-No additional per-capture CSVs are written by `main()`.
+No additional per-capture CSVs are written by `main()`. For a CSV/config/plots run
+without an NPZ, call `save_data(..., save_npz=False)`. If `config` is omitted from
+the direct call, the shared `DEFAULTS` settings are used for the config snapshot.
 
 Open [notebooks/investigate_analysis_1.ipynb](notebooks/investigate_analysis_1.ipynb)
 to explore `outputs/build/analysis_1.npz`. It includes metadata and dataset
@@ -259,6 +324,8 @@ inventories, waveform and spectrum plots, spectral metrics, harmonic candidates,
 and a capture-by-capture reconstruction of the four averaging results. Run the
 cells in order with the project's Python environment; edit `ARCHIVE_PATH` or
 `CAPTURE_INDEX` to inspect another archive or capture.
+For new runs, set the notebook's `ARCHIVE_PATH` to a path such as
+`PROJECT_ROOT / "outputs" / "build" / "run1" / "analysis.npz"`.
 
 ## Run a selected number of captures
 

@@ -20,6 +20,7 @@ class AveragingSnrTests(unittest.TestCase):
         config["plot"]["enabled"] = False
         config["I/O"]["save_data"] = False
         config["averaging"]["N"] = 16
+        config["averaging"]["snr_sweep"] = False
         config["fft"].update(window="boxcar", padding_factor=1, cutoff_khz=None)
         config["snr"].update(signal_band_khz=[100, 110], noise_band_khz=[200, 250])
         time = np.arange(4000) / 1e6

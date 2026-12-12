@@ -77,6 +77,9 @@ class ConfigTests(unittest.TestCase):
             ("harmonic_detection", "tolerance_khz"): [-1, float("inf")],
             ("averaging", "methods"): [None, "time", ["unknown"], ["complex"],
                                        ["time", "time"], [1], [{"time": True}]],
+            ("averaging", "snr_sweep"): [1, "true", None],
+            ("averaging", "M"): [[], None, 4, [0], [-1], [True], [1.5], [1, 1]],
+            ("plot", "snr_plot"): [1, "true", None],
             ("decay", "expected_frequency_hz"): [0],
             ("calibration", "ref_mz"): [-1],
         }
@@ -111,6 +114,7 @@ class ConfigTests(unittest.TestCase):
         config = deepcopy(DEFAULTS)
         config["mode"] = "dummy"
         config["averaging"]["N"] = 3
+        config["averaging"]["snr_sweep"] = False
         config["I/O"]["save_data"] = False
         config["plot"]["enabled"] = False
         with (

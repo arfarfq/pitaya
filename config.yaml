@@ -1,7 +1,7 @@
 # Units are seconds, volts, Hz, and samples unless a key says otherwise.
 # Edit this file, then run: uv run python main.py
 # Relative I/O paths are resolved against the process working directory.
-mode: read # record: hardware acquisition; dummy: local generation; read: saved CSVs
+mode: dummy # record: hardware acquisition; dummy: local generation; read: saved CSVs
 
 connection:
   host: rp-f0f7aa.local
@@ -38,17 +38,18 @@ acquisition:
   read_block_samples: 8192
 
 I/O:
-  save_data: true # save captures, analysis results, and config in a compressed NPZ
+  save_data: false # NPZ, results CSV, and config under write_directory/run<i>/
   read: outputs/noise
   write_directory: outputs/build
 
 plot:
   enabled: true # master switch for all plots
   show: true # open figure windows
-  save: true # PNGs under I/O.write_directory/plots_<n>
+  save: false # PNGs alongside the other files in write_directory/run<i>/
   figsize: [10, 4]
   linewidth: 0.7
   grid_alpha: 0.3
+  snr_plot: true # one SNR-vs-capture-count axis for the selected averaging methods
 
   single_signal: true # first capture in the time domain
   average_signal: true # time-domain average
@@ -59,10 +60,10 @@ plot:
   method_c: true # amplitude-spectrum average, amplitude in V
   method_d: true # mean squared amplitude in V²
 
-  method_a_log: true # logarithmic y-axis, frequency axis stays linear
+  method_a_log: true # dB re 1 V peak, using 20*log10(amplitude / 1 V)
   method_b_log: true
   method_c_log: true
-  method_d_log: true
+  method_d_log: true # 10*log10(mean squared amplitude / (1 V)²)
 
 # Settings for DataProcessor(capture, config=config), shared by all three modes.
 fft:
@@ -83,6 +84,8 @@ harmonic_detection:
 
 averaging:
   N: 128 # number of captures to average (None means all)
+  snr_sweep: true # compare the cumulative capture counts in M
+  M: [1, 4, 16, 64, 128]
   methods: # Comment out an entry to skip it; use [] to skip all averaging
     - time # Method A
     - complex_spectra # Method B

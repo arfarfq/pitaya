@@ -17,6 +17,7 @@ class SavedCaptureWorkflowTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.config = deepcopy(main.DEFAULTS)
+        self.config["averaging"]["snr_sweep"] = False
         self.config["mode"] = "read"
         self.config["I/O"]["read"] = self.directory.name
         self.config["I/O"]["write_directory"] = str(Path(self.directory.name) / "build")
@@ -121,7 +122,7 @@ class SavedCaptureWorkflowTests(unittest.TestCase):
         captures = fft.call_args.args[0]
         self.assertFalse(np.array_equal(captures[0].voltage_v, captures[1].voltage_v))
         self.assertEqual((Path(self.directory.name) / "capture_1.csv").read_bytes(), existing)
-        archives = list(Path(self.config["I/O"]["write_directory"]).glob("analysis_*.npz"))
+        archives = list(Path(self.config["I/O"]["write_directory"]).glob("run*/analysis.npz"))
         self.assertEqual(len(archives), 1)
         self.assertEqual(len(list(Path(self.directory.name).glob("capture_*.csv"))), 1)
         with np.load(archives[0], allow_pickle=False) as saved:

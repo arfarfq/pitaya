@@ -1,22 +1,41 @@
-"""Save captures, analysis results, and run metadata as compressed NPZ archives."""
+"""Keep each run's archive, metric summary, config, and plots together."""
 
+import csv
 import json
 from dataclasses import fields
 from datetime import datetime, timezone
 from itertools import count
 from pathlib import Path
+import shutil
 import re
 import numpy as np
+import yaml
+
+from src.config import DEFAULTS
 from src.data_processor import Capture
 
 
-def save_data(results, captures, output_dir, *, config=None):
-    """Save all Capture fields and run metadata in a compressed NPZ; return its path.
+def create_run_directory(output_dir):
+    """Reserve the first unused run<i> directory without changing earlier runs."""
+    for index in count(1):
+        directory = Path(output_dir) / f"run{index}"
+        try:
+            directory.mkdir(parents=True, exist_ok=False)
+        except FileExistsError:
+            continue
+        return directory
 
-    Arrays use captures/<index>/<field> and results/<method>/<field> keys.
-    Missing fields are listed in metadata_json; harmonics use a structured array.
-    Everything can be loaded with np.load(path, allow_pickle=False).
+
+def save_data(results, captures, output_dir, *, config=None, save_npz=True):
+    """Create a run directory, write its data/summary/config, and return the directory.
+
+    analysis.npz preserves every Capture field. results.csv contains one row per
+    selected method with scalar metrics and a JSON harmonic list, without arrays.
+    config.yaml records effective settings (DEFAULTS when config is omitted).
+    Set save_npz=False for a summary/config run without the raw-data archive.
+    Pass the returned directory to plot_results() to save PNGs alongside these.
     """
+    config = DEFAULTS if config is None else config
     payload = {}
     missing = []
     harmonic_dtype = [
@@ -25,7 +44,7 @@ def save_data(results, captures, output_dir, *, config=None):
     groups = (
         ("captures", enumerate(captures.values())),
         ("results", results.items()),
-    )
+    ) if save_npz else ()
     for group, items in groups:
         for name, capture in items:
             for field in fields(Capture):
@@ -68,21 +87,41 @@ def save_data(results, captures, output_dir, *, config=None):
     }
     payload["metadata_json"] = np.asarray(json.dumps(metadata, default=json_value, allow_nan=False))
 
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    for index in count(1):
-        path = output_dir / f"analysis_{index}.npz"
-        try:
-            output_file = path.open("xb")
-        except FileExistsError:
-            continue
-        try:
-            with output_file:
+    # Normalize Path and NumPy scalar values identically in the NPZ and YAML.
+    config_snapshot = json.loads(payload["metadata_json"].item())["config"]
+    config_yaml = yaml.safe_dump(config_snapshot, sort_keys=False, allow_unicode=True)
+    columns = ("method", "n_captures", "snr_db", "noise_floor_v", "fwhm_khz",
+               "fundamental_khz", "harmonic_count", "harmonics")
+    rows = []
+    for name, result in results.items():
+        harmonics = None if result.harmonics is None else [
+            {field: harmonic[field] for field in ("order", "frequency_khz", "amplitude")}
+            for harmonic in result.harmonics
+        ]
+        rows.append({
+            "method": name, "n_captures": len(captures), "snr_db": result.snr_db,
+            "noise_floor_v": result.noise_floor_v, "fwhm_khz": result.fwhm,
+            "fundamental_khz": result.fundamental_khz,
+            "harmonic_count": None if harmonics is None else len(harmonics),
+            "harmonics": json.dumps(harmonics, default=json_value, allow_nan=False),
+        })
+
+    directory = create_run_directory(output_dir)
+    try:
+        if save_npz:
+            with (directory / "analysis.npz").open("xb") as output_file:
                 np.savez_compressed(output_file, **payload)
-        except BaseException:
-            path.unlink(missing_ok=True)
-            raise
-        return path
+        with (directory / "results.csv").open("x", newline="", encoding="utf-8") as summary:
+            writer = csv.DictWriter(summary, fieldnames=columns)
+            writer.writeheader()
+            writer.writerows(rows)
+        (directory / "config.yaml").write_text(config_yaml, encoding="utf-8")
+    except BaseException:
+        # Only this newly reserved run belongs to this save operation.
+        shutil.rmtree(directory)
+        raise
+    return directory
+
 
 def saved_capture_paths(directory):
     """Sort numbered capture files numerically (capture_2 before capture_10)."""

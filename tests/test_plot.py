@@ -13,6 +13,7 @@ import numpy as np
 from src.config import DEFAULTS, validate_config
 from src.data_processor import Capture
 from src.plot import plot_results
+from src.save_data import create_run_directory
 
 
 PLOT_SWITCHES = (
@@ -115,9 +116,12 @@ class PlotTests(unittest.TestCase):
             np.testing.assert_array_equal(linear.lines[0].get_xdata(), result.frequency_khz)
             np.testing.assert_array_equal(linear.lines[0].get_ydata(), expected)
             self.assertEqual(linear.get_yscale(), "linear")
-            self.assertEqual(log.get_yscale(), "log")
+            self.assertEqual(log.get_yscale(), "linear")
             self.assertEqual(log.get_xscale(), "linear")
-            np.testing.assert_allclose(log.lines[0].get_ydata()[1:], expected[1:])
+            multiplier = 10 if method == "d" else 20
+            np.testing.assert_allclose(log.lines[0].get_ydata()[1:],
+                                       multiplier * np.log10(expected[1:]))
+            self.assertEqual(log.get_ylabel(), "Level (dB re 1 V peak)")
             self.assertTrue(np.ma.getmaskarray(log.lines[0].get_ydata())[0])
         self.assertEqual(figures["method_d"].axes[0].get_ylabel(), "Squared amplitude (V²)")
         np.testing.assert_array_equal(self.results["power_spectra"].power_v2, [0, 5, 0.25])
@@ -135,6 +139,25 @@ class PlotTests(unittest.TestCase):
         show.assert_not_called()
         self.assertFalse(self.destination.exists())
 
+    def test_db_reference_and_amplitude_power_equivalence(self):
+        self.only("method_a_log", "method_b_log", "method_c_log", "method_d_log")
+        amplitude = np.array([0, 1, 0.1, 0.01])
+        for result in self.results.values():
+            result.frequency_khz = np.array([0, 105, 210, 315])
+        self.results["time"].spectrum = amplitude.astype(complex) * 1j
+        self.results["complex_spectra"].spectrum = amplitude * 10
+        self.results["amplitude_spectra"].spectrum = amplitude * 2
+        self.results["power_spectra"].power_v2 = amplitude ** 2
+        figures = plot_results(self.results, self.captures, self.destination, self.config)
+        values = {name: figure.axes[0].lines[0].get_ydata()[1:]
+                  for name, figure in figures.items()}
+        np.testing.assert_allclose(values["method_a_log"], [0, -20, -40])
+        np.testing.assert_allclose(values["method_d_log"], [0, -20, -40])
+        np.testing.assert_allclose(values["method_b_log"], [20, 0, -20])
+        np.testing.assert_allclose(values["method_c_log"], [6.020599913, -13.979400087, -33.979400087])
+        np.testing.assert_array_equal(self.results["time"].spectrum, amplitude * 1j)
+        np.testing.assert_array_equal(self.results["power_spectra"].power_v2, amplitude ** 2)
+
     def test_zero_spectra_do_not_invent_values_for_log_plots(self):
         self.only("method_a_log", "method_d_log")
         self.results["time"].spectrum[:] = 0
@@ -146,22 +169,23 @@ class PlotTests(unittest.TestCase):
                 figure.canvas.draw()
                 axis = figure.axes[0]
                 self.assertTrue(np.ma.getmaskarray(axis.lines[0].get_ydata()).all())
-                self.assertIn("No positive values", axis.texts[0].get_text())
+                self.assertIn("No positive finite values", axis.texts[0].get_text())
         self.assertFalse(any("no positive values" in str(warning.message).lower() for warning in caught))
 
     def test_saves_selected_pngs_without_overwriting_earlier_plots(self):
         self.only("single_vs_average", "method_a_log", "method_d")
         self.settings["save"] = True
         with patch("src.plot.plt.show") as show:
-            plot_results(self.results, self.captures, self.destination, self.config)
-            first = self.destination / "plots_1"
+            first = create_run_directory(self.destination)
+            plot_results(self.results, self.captures, first, self.config)
             before = {path.name: path.read_bytes() for path in first.iterdir()}
             self.assertEqual(set(before), {f"{name}.png" for name in PLOT_SWITCHES if self.settings[name]})
             self.assertTrue(all(len(value) > 0 for value in before.values()))
-            plot_results(self.results, self.captures, self.destination, self.config)
+            second = create_run_directory(self.destination)
+            plot_results(self.results, self.captures, second, self.config)
         show.assert_not_called()
         self.assertEqual(before, {path.name: path.read_bytes() for path in first.iterdir()})
-        self.assertEqual({path.name for path in (self.destination / "plots_2").iterdir()}, set(before))
+        self.assertEqual({path.name for path in second.iterdir()}, set(before))
         self.assertEqual(plt.get_fignums(), [])
 
     def test_show_opens_enabled_figures_once(self):

@@ -107,6 +107,7 @@ def validate_config(config):
         "plot": {
             "enabled": boolean,
             "show": boolean, "save": boolean,
+            "snr_plot": boolean,
             "single_signal": boolean, "average_signal": boolean,
             "single_vs_average": boolean,
             "method_a": boolean, "method_b": boolean,
@@ -130,6 +131,11 @@ def validate_config(config):
         "averaging": {
             "N": (lambda v: positive_integer(v) or (v is None and mode == "read"),
                   "must be a positive integer (or null when mode is 'read')"),
+            "snr_sweep": boolean,
+            "M": (lambda value: isinstance(value, list) and bool(value)
+                  and all(positive_integer(n) for n in value)
+                  and len(value) == len(set(value)),
+                  "must be a nonempty list of unique positive integers"),
             "methods": (
                 lambda value: isinstance(value, list)
                 and all(isinstance(name, str) and name in (
@@ -183,6 +189,11 @@ def validate_config(config):
                 scaled = valid[path] / factor if key == "fundamental_hz" else valid[path] * factor
                 if not positive(scaled):
                     errors.append(f"{path} must remain finite and positive after debug scaling")
+
+    if (valid.get("averaging.snr_sweep") and valid.get("averaging.N") is not None
+            and "averaging.M" in valid
+            and max(valid["averaging.M"]) > valid["averaging.N"]):
+        errors.append("averaging.M cannot exceed averaging.N when snr_sweep is enabled")
 
     signal = valid.get("snr.signal_band_khz")
     noise = valid.get("snr.noise_band_khz")

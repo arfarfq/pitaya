@@ -18,6 +18,7 @@ from src.data_processor import Capture
 class AnalysisTests(unittest.TestCase):
     def setUp(self):
         self.config = deepcopy(DEFAULTS)
+        self.config["averaging"]["snr_sweep"] = False
         self.config["plot"]["enabled"] = False
         self.config["plot"]["save"] = False
         self.config["I/O"]["save_data"] = False

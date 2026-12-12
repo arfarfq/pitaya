@@ -70,13 +70,13 @@ def analyse(captures, config):
     return results
 
 
-@timer
 def main(config=DEFAULTS):
     """Record or load N captures, process, compare and optionally plot.
 
     Select captures from matching experiment settings and aligned triggers.
     mode selects hardware recording, dummy generation, or saved-file reading.
     """
+
     validate_config(config)
     config = config.copy()
     N = config["averaging"]["N"]
@@ -111,17 +111,36 @@ def main(config=DEFAULTS):
         ):
             raise ValueError("Captures must have matching time grids before averaging")
 
-    # Performs FFT on all captures and stores the results in each Capture object.
+    snr_sweep = config["averaging"]["snr_sweep"]
+    M = config["averaging"]["M"]
+    if snr_sweep and max(M) > len(captures):
+        raise ValueError(f"SNR sweep requires {max(M)} captures; got {len(captures)}")
+
+    # Individual FFTs are calculated once and reused by every sweep subset.
     fft_agg(captures, config)
-
     results = analyse(captures, config)
+    snr_n = {}
 
-    if io["save_data"]:
-        path = save_data(results, captures, write_directory, config=config)
-        print(f"Saved captures and analysis results to {path}")
+    if snr_sweep:
+        capture_items = list(captures.items())
+
+        for n in M:
+            results_n = results if n == len(captures) else analyse(dict(capture_items[:n]), config)
+
+            snr_n[n] = {
+                method: capture.snr_db
+                for method, capture in results_n.items()
+            }
+
+    run_directory = write_directory
+    save_plots = config["plot"]["enabled"] and config["plot"]["save"]
+    if io["save_data"] or save_plots:
+        run_directory = save_data(results, captures, write_directory, config=config,
+                                  save_npz=io["save_data"])
+        print(f"Saved run to {run_directory}")
 
     if config["plot"]["enabled"]:
-        plot_results(results, captures, write_directory, config=config)
+        plot_results(results, captures, run_directory, config=config, snr_n=snr_n)
 
     return results
 
