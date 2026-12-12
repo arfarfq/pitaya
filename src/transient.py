@@ -25,8 +25,12 @@ class RecordTransient:
         # Reuse this generator so successive runs get fresh, reproducible noise.
         self.rng = rng if rng is not None else np.random.default_rng(config["noise"]["seed"])
         waveform = self.config["waveform"]
-        self.factor = waveform["debug_time_factor"] if waveform["one_second"] else 1
-        self.duration_s = waveform["duration_s"] * self.factor
+        if config["mode"] == "experimental":
+            self.factor = 1
+            self.duration_s = config["experimental"]["capture_duration_s"]
+        else:
+            self.factor = waveform["debug_time_factor"] if waveform["one_second"] else 1
+            self.duration_s = waveform["duration_s"] * self.factor
         # Keep normalized generator samples separate from physical voltages.
         self.generated_time_s = None
         self.generated_samples = None
@@ -54,9 +58,9 @@ class RecordTransient:
         # Apply the decaying envelope here; the DAC amplitude is applied later.
         return time_s, np.exp(-time_s / tau_s) * triangle
 
-    def generate_square(self, start_s, width_s, high, low):
+    def generate_square(self, start_s, width_s, high, low, *, duration_s=None):
         """Return a control pulse with explicit timing (seconds) and normalized levels."""
-        duration_s = self.duration_s
+        duration_s = self.duration_s if duration_s is None else duration_s
         waveform_samples = self.config["waveform"]["samples"]
         if not math.isfinite(start_s) or not 0 <= start_s < duration_s:
             raise ValueError("start_s must be within the waveform duration")
@@ -130,13 +134,13 @@ class RecordTransient:
 
     # Hardware: upload first, then arm before triggering playback.
 
-    def upload_signal(self, samples):
+    def upload_signal(self, samples, *, duration_s=None, amplitude_v=None, idle_v=0.0):
         """Upload/configure one OUT1 burst; leave the output off until capture."""
         connection = self.config["connection"]
         host, port = connection["host"], connection["port"]
         socket_timeout_s = connection["socket_timeout_s"]
-        duration_s = self.duration_s
-        amplitude_v = self.config["waveform"]["amplitude_v"]
+        duration_s = self.duration_s if duration_s is None else duration_s
+        amplitude_v = self.config["waveform"]["amplitude_v"] if amplitude_v is None else amplitude_v
 
         samples = np.asarray(samples, dtype=float)
         # The standard arbitrary waveform buffer has a fixed hardware length.
@@ -168,8 +172,8 @@ class RecordTransient:
                 send("SOUR1:BURS:STAT BURST")
                 send("SOUR1:BURS:NCYC 1")
                 send("SOUR1:BURS:NOR 1")
-                send("SOUR1:INITValue 0")
-                send("SOUR1:BURS:LASTValue 0")
+                send(f"SOUR1:INITValue {idle_v:g}")
+                send(f"SOUR1:BURS:LASTValue {idle_v:g}")
                 send("SOUR1:TRig:SOUR INT")
 
             finally:
@@ -181,6 +185,9 @@ class RecordTransient:
         self.time_s = self.voltage_v = None
         connection = self.config["connection"]
         capture = self.config["acquisition"]
+        experimental = self.config["mode"] == "experimental"
+        experiment = self.config["experimental"] if experimental else None
+        trigger_source = "CH1_PE" if experimental else "AWG_PE"
         host, port = connection["host"], connection["port"]
         socket_timeout_s = connection["socket_timeout_s"]
         duration_s = self.duration_s
@@ -198,7 +205,7 @@ class RecordTransient:
         pre_samples = math.ceil(pre_trigger_s * fs_hz)
         sample_count = pre_samples + math.ceil((duration_s + post_trigger_s) * fs_hz)
 
-        # Samples before the generator trigger have negative timestamps.
+        # Samples before the selected trigger have negative timestamps.
         time_s = (np.arange(sample_count) - pre_samples) / fs_hz
 
         # Align the DMA buffer to 64 bytes, with extra samples trimmed after reading.
@@ -234,22 +241,42 @@ class RecordTransient:
                     send(f"ACQ:AXI:SOUR1:TRIG:DLY {buffer_samples - pre_samples}")
                     send("ACQ:AXI:SOUR1:ENable ON")
 
+                    if experimental:
+                        send(f"ACQ:TRIG:LEV {experiment['trigger_level_v']:g}")
+                        send(f"ACQ:TRIG:HYST {experiment['trigger_hysteresis_v']:g}")
+                        # The uploaded burst holds pulse_low_v until playback is triggered.
+                        send("OUTPUT1:STATE ON")
+
                     # Start sampling and fill the pre-trigger history.
                     send("ACQ:START")
                     time.sleep(max(arm_delay_s, pre_samples / fs_hz))
-                    # Arm IN1 to wait for the generator's internal trigger.
-                    send("ACQ:TRIG AWG_PE")
+                    # The pulse itself must cross IN1's threshold in experimental mode.
+                    send(f"ACQ:TRIG {trigger_source}")
                     if query("ACQ:TRIG:STAT?") != "WAIT":
-                        raise RuntimeError("Acquisition did not arm on AWG_PE")
-                    send("OUTPUT1:STATE ON")
-                    # Play the uploaded transient; this also triggers IN1 acquisition.
+                        raise RuntimeError(f"Acquisition did not arm on {trigger_source}")
+                    if not experimental:
+                        send("OUTPUT1:STATE ON")
+                    # Only start the one-shot generator after acquisition is armed.
                     send("SOUR1:TRig:INT")
+
+                    if experimental:
+                        trigger_deadline = time.monotonic() + experiment["trigger_timeout_s"]
+                        while True:
+                            status = query("ACQ:TRIG:STAT?")
+                            if status == "TD":
+                                break
+                            if status != "WAIT":
+                                raise RuntimeError(f"Unexpected IN1 trigger status: {status}")
+                            if time.monotonic() >= trigger_deadline:
+                                raise TimeoutError("Capture timed out waiting for the IN1 threshold crossing")
+                            time.sleep(poll_interval_s)
 
                     # Allow the physical recording duration plus a timeout margin.
                     deadline = time.monotonic() + buffer_samples / fs_hz + capture_timeout_s
                     while query("ACQ:AXI:SOUR1:TRIG:FILL?") != "1":
                         if time.monotonic() >= deadline:
-                            raise TimeoutError("Capture timed out waiting for AWG playback")
+                            reason = "IN1 post-trigger samples" if experimental else "AWG playback"
+                            raise TimeoutError(f"Capture timed out waiting for {reason}")
                         time.sleep(poll_interval_s)
                     send("ACQ:STOP")
 
@@ -307,14 +334,27 @@ class RecordTransient:
     # Orchestration, separate from individual waveform/hardware operations.
 
     def run(self):
-        """Prepare and return a dummy waveform, or upload and capture hardware data.
+        """Simulate, record a generated transient, or pulse and capture an experiment.
 
         Saving and plotting are separate explicit actions. Repeated calls use
         fresh noise from the same random generator.
         """
         mode = self.config["mode"]
         if mode == "read":
-            raise ValueError("RecordTransient.run() requires mode 'record' or 'dummy'; use main() to read files")
+            raise ValueError("RecordTransient.run() requires 'record', 'dummy', or 'experimental'; use main() to read files")
+
+        if mode == "experimental":
+            pulse = self.config["experimental"]
+            self.generated_time_s = self.generated_samples = None
+            self.time_s = self.voltage_v = None
+            self.generated_time_s, self.generated_samples = self.generate_square(
+                pulse["pulse_delay_s"], pulse["pulse_width_s"],
+                pulse["pulse_high_v"], pulse["pulse_low_v"], duration_s=pulse["pulse_period_s"])
+            # At 1 V generator amplitude and zero offset, buffer values equal volts.
+            self.upload_signal(self.generated_samples, duration_s=pulse["pulse_period_s"],
+                               amplitude_v=1.0, idle_v=pulse["pulse_low_v"])
+            return self.capture_signal()
+
         amplitude_v = self.config["waveform"]["amplitude_v"]
         times, samples = self.prepare_signal()
 
@@ -322,7 +362,7 @@ class RecordTransient:
             # Return the generated voltage directly, without opening any sockets.
             self.time_s, self.voltage_v = times, amplitude_v * samples
             return self.time_s, self.voltage_v
-        
+
         # Upload leaves OUT1 off; capture arms IN1 before triggering playback.
         self.upload_signal(samples)
         return self.capture_signal()

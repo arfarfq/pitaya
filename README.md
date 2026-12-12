@@ -15,11 +15,12 @@ mode: read
 | `record` | Generate and upload fresh waveforms, acquire from the board, and process the captures. |
 | `dummy` | Generate fresh simulated captures locally without hardware and process them. |
 | `read` | Load saved `capture_*.csv` files and process them without hardware. |
+| `experimental` | Arm IN1 on a rising voltage threshold, send one square pulse on OUT1, and process the captured response. |
 
-The default is `read`. Replace the previous `mode.record`/`mode.dummy` flags
+Replace the previous `mode.record`/`mode.dummy` flags
 with this single value; unknown values are rejected before experiment I/O.
 `averaging.N` selects the number of captures. It must be a positive integer
-for `record` and `dummy`; in `read`, null loads all available files.
+for `record`, `dummy`, and `experimental`; in `read`, null loads all available files.
 `averaging.methods` selects which averages to compute. Comment out individual
 entries to omit them, or set `methods: []` for no averaging:
 
@@ -32,6 +33,28 @@ averaging:
     - amplitude_spectra
     - power_spectra
 ```
+
+For experimental acquisition, set `mode: experimental` and physically connect
+OUT1 to the experiment and IN1. The `experimental` section controls the pulse
+low/high voltages, delay, width, total playback period, IN1 trigger threshold
+and hysteresis, trigger timeout, and capture duration. Voltage settings are in
+volts. The low and high levels must straddle the threshold with hysteresis
+margin; pulse timing is sampled on the 16,384-point generator waveform.
+
+OUT1 holds the configured low level while the pre-trigger buffer fills. After
+IN1 reports that it is armed, OUT1 plays one pulse and returns to the low level.
+The physical rising edge at IN1 triggers acquisition; timestamps are relative
+to that crossing. Acquisition margins still use `acquisition.pre_trigger_s`
+and `post_trigger_s`. Experimental mode uses its own duration and pulse settings,
+independently of `waveform` and its debug time scaling. OUT1 is disabled after
+capture or an acquisition error.
+
+Each capture emits one pulse. For a single experiment, use `averaging.N: 1`
+and `averaging.snr_sweep: false`. Larger `N` repeats the experiment that many
+times. The command sequence follows the Red Pitaya
+[acquisition](https://redpitaya.readthedocs.io/en/latest/appsFeatures/remoteControl/command_list/commands-acq.html)
+and [generator](https://redpitaya.readthedocs.io/en/latest/appsFeatures/remoteControl/command_list/commands-gen.html)
+interfaces; hardware behavior still needs bench verification.
 
 Enable `averaging.snr_sweep` to compare cumulative prefixes of the loaded or
 recorded captures. `averaging.M` specifies the positive, unique capture counts.

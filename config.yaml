@@ -1,7 +1,7 @@
 # Units are seconds, volts, Hz, and samples unless a key says otherwise.
 # Edit this file, then run: uv run python main.py
 # Relative I/O paths are resolved against the process working directory.
-mode: dummy # record: hardware acquisition; dummy: local generation; read: saved CSVs
+mode: dummy # record: generated transient; dummy: local simulation; read: saved CSVs; experimental: OUT1 pulse and IN1 threshold capture
 
 connection:
   host: rp-f0f7aa.local
@@ -36,6 +36,19 @@ acquisition:
   capture_timeout_s: 3.0 # extra allowance beyond the capture duration
   poll_interval_s: 0.01
   read_block_samples: 8192
+
+# Used only by mode: experimental. Wire the OUT1 pulse to the experiment and IN1.
+# Output levels are volts; the pulse must cross the actual IN1 trigger threshold.
+experimental:
+  capture_duration_s: 0.010 # capture after the threshold crossing, plus acquisition margins
+  pulse_period_s: 0.001 # duration of the single uploaded burst, including low time
+  pulse_delay_s: 0.0001 # low time before the rising edge, after software playback starts
+  pulse_width_s: 0.0001 # high time; one pulse per capture
+  pulse_low_v: 0.0
+  pulse_high_v: 0.8
+  trigger_level_v: 0.4 # IN1 rising edge: ACQ:TRIG CH1_PE
+  trigger_hysteresis_v: 0.005
+  trigger_timeout_s: 30.0 # wait for the physical IN1 threshold crossing
 
 I/O:
   save_data: false # NPZ, results CSV, and config under write_directory/run<i>/
@@ -84,7 +97,7 @@ harmonic_detection:
 
 averaging:
   N: 128 # number of captures to average (None means all)
-  snr_sweep: true # compare the cumulative capture counts in M
+  snr_sweep: false # compare the cumulative capture counts in M
   M: [1, 4, 16, 64, 128]
   methods: # Comment out an entry to skip it; use [] to skip all averaging
     - time # Method A

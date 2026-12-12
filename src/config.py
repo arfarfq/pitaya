@@ -99,6 +99,18 @@ def validate_config(config):
             "arm_delay_s": nonneg, "capture_timeout_s": pos,
             "poll_interval_s": pos, "read_block_samples": pos_int,
         },
+        "experimental": {
+            "capture_duration_s": pos,
+            "pulse_period_s": (lambda v: number(v, minimum=1 / 50_000_000, maximum=1),
+                               "must be between 20 ns and 1 s (generator playback period)"),
+            "pulse_delay_s": nonneg, "pulse_width_s": pos,
+            "pulse_low_v": (lambda v: number(v, minimum=-1, maximum=1),
+                            "must be finite and within [-1, 1] V"),
+            "pulse_high_v": (lambda v: number(v, minimum=-1, maximum=1),
+                             "must be finite and within [-1, 1] V"),
+            "trigger_level_v": finite, "trigger_hysteresis_v": nonneg,
+            "trigger_timeout_s": pos,
+        },
         "I/O": {
             "save_data": boolean,
             "read": nonempty_path,
@@ -149,8 +161,8 @@ def validate_config(config):
         "decay": {"expected_frequency_hz": pos, "prominence_fraction": frac},
         "calibration": {"ref_khz": pos, "ref_mz": pos},
     }
-    if not isinstance(mode, str) or mode not in ("record", "dummy", "read"):
-        errors.append("mode must be 'record', 'dummy', or 'read'")
+    if not isinstance(mode, str) or mode not in ("record", "dummy", "read", "experimental"):
+        errors.append("mode must be 'record', 'dummy', 'read', or 'experimental'")
 
     waveform = config.get("waveform")
     if isinstance(waveform, Mapping) and (
@@ -189,6 +201,20 @@ def validate_config(config):
                 scaled = valid[path] / factor if key == "fundamental_hz" else valid[path] * factor
                 if not positive(scaled):
                     errors.append(f"{path} must remain finite and positive after debug scaling")
+
+    experiment_keys = ("pulse_period_s", "pulse_delay_s", "pulse_width_s")
+    if all(f"experimental.{key}" in valid for key in experiment_keys):
+        period, delay, width = (valid[f"experimental.{key}"] for key in experiment_keys)
+        sample_step = period / 16384
+        if width < sample_step:
+            errors.append("experimental.pulse_width_s must span at least one waveform sample")
+        if delay + width > period - sample_step:
+            errors.append("experimental pulse delay and width must fit in pulse_period_s with a trailing low sample")
+    level_keys = ("pulse_low_v", "pulse_high_v", "trigger_level_v", "trigger_hysteresis_v")
+    if all(f"experimental.{key}" in valid for key in level_keys):
+        low, high, level, hysteresis = (valid[f"experimental.{key}"] for key in level_keys)
+        if not (low < level - hysteresis and level + hysteresis < high):
+            errors.append("experimental pulse levels must straddle trigger_level_v with trigger_hysteresis_v margin")
 
     if (valid.get("averaging.snr_sweep") and valid.get("averaging.N") is not None
             and "averaging.M" in valid

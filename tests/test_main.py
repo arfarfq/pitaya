@@ -88,7 +88,7 @@ class SavedCaptureWorkflowTests(unittest.TestCase):
                 main.main(self.config)
 
     def test_recording_requires_positive_integer_count_before_io(self):
-        for mode in ("record", "dummy"):
+        for mode in ("record", "dummy", "experimental"):
             self.config["mode"] = mode
             for count in (None, 0, -1, 1.5, True):
                 self.config["averaging"]["N"] = count

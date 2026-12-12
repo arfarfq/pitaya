@@ -74,7 +74,8 @@ def main(config=DEFAULTS):
     """Record or load N captures, process, compare and optionally plot.
 
     Select captures from matching experiment settings and aligned triggers.
-    mode selects hardware recording, dummy generation, or saved-file reading.
+    mode selects generated recording, dummy generation, saved-file reading,
+    or an experimental OUT1 pulse with an IN1 threshold-triggered capture.
     """
 
     validate_config(config)
