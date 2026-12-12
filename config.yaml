@@ -51,14 +51,14 @@ experimental:
   trigger_timeout_s: 30.0 # wait for the physical IN1 threshold crossing
 
 I/O:
-  save_data: false # NPZ, results CSV, and config under write_directory/run<i>/
-  read: outputs/noise
+  save_data: true # NPZ, results CSV, and config under write_directory/run<i>/
+  read: data/noise
   write_directory: outputs/build
 
 plot:
   enabled: true # master switch for all plots
-  show: true # open figure windows
-  save: false # PNGs alongside the other files in write_directory/run<i>/
+  show: false # open figure windows
+  save: true # PNGs alongside the other files in write_directory/run<i>/
   figsize: [10, 4]
   linewidth: 0.7
   grid_alpha: 0.3
@@ -96,7 +96,7 @@ harmonic_detection:
   # The fundamental is selected within snr.signal_band_khz.
 
 averaging:
-  N: 128 # number of captures to average (None means all)
+  N: 256 # number of captures to average (None means all)
   snr_sweep: false # compare the cumulative capture counts in M
   M: [1, 4, 16, 64, 128]
   methods: # Comment out an entry to skip it; use [] to skip all averaging
