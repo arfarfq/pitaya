@@ -159,21 +159,37 @@ class DataProcessor:
 
 
     def peak_fwhm(self, *, band_khz=None):
-        """Return and store amplitude FWHM in kHz for the strongest peak."""
+        """Measure the strongest in-band peak at half its absolute amplitude.
+
+        Interpolate crossings on the full frequency grid. Return the width
+        in kHz, or None if either crossing is absent.
+        """
         self.data.fwhm = None
+        if self.data.frequency_khz is None or self.data.spectrum is None:
+            raise ValueError("Call dft() before peak_fwhm()")
         x = np.asarray(self.data.frequency_khz)
         y = np.abs(self.data.spectrum)
+        if (x.ndim != 1 or x.shape != y.shape or x.size == 0
+                or not np.isfinite(x).all() or not np.isfinite(y).all()
+                or np.any(x[1:] <= x[:-1])):
+            raise ValueError("FWHM requires matching finite 1D arrays with increasing frequencies")
 
         candidates = np.arange(x.size)
         if band_khz is not None:
             low, high = band_khz
+            if not (np.isfinite(low) and np.isfinite(high) and 0 <= low <= high):
+                raise ValueError("Invalid FWHM search band")
             candidates = candidates[(x >= low) & (x <= high)]
+            if not candidates.size:
+                raise ValueError("FWHM band contains no frequency bins")
 
         peak = candidates[np.argmax(y[candidates])]
         half_max = y[peak] / 2
 
-        left = np.flatnonzero(y[:peak] <= half_max)[-1]
-        right = peak + np.flatnonzero(y[peak + 1:] <= half_max)[0]
+        left_bins = np.flatnonzero(y[:peak] <= half_max)
+        right_bins = np.flatnonzero(y[peak + 1:] <= half_max)
+        if y[peak] == 0 or not left_bins.size or not right_bins.size:
+            return None
 
         def crossing(i):
             return x[i] + (
@@ -182,7 +198,8 @@ class DataProcessor:
                 / (y[i + 1] - y[i])
             )
 
-        self.data.fwhm = float(crossing(right) - crossing(left))
+        # crossing() takes the lower-frequency bin of each bracketing pair.
+        self.data.fwhm = float(crossing(peak + right_bins[0]) - crossing(left_bins[-1]))
 
         return self.data.fwhm
 
@@ -224,41 +241,44 @@ class DataProcessor:
         self.data.fundamental_khz = fundamental
         return fundamental, self.data.harmonics
 
+    @staticmethod
+    def _mean_arrays(arrays):
+        """Average one array at a time, including disk-backed capture arrays."""
+        first = next(arrays)
+        total = np.array(first, dtype=np.result_type(first, np.float64), copy=True)
+        count = 1
+        for values in arrays:
+            if values.shape != total.shape:
+                raise ValueError("Averaging requires matching array shapes")
+            total += values
+            count += 1
+        return total / count
+
     def average_time_domain(self, captures):
         """A: store mean voltages and timestamps in data; call dft() next."""
-        voltage_matrix = np.stack([
-            capture.voltage_v for capture in captures.values()
-        ])
-        self.data.voltage_v = voltage_matrix.mean(axis=0)
+        self.data.voltage_v = self._mean_arrays(capture.voltage_v for capture in captures.values())
         self.data.time_s = next(iter(captures.values())).time_s.copy()
 
     def average_complex_spectra(self, captures):
         """B: store the mean complex spectrum and its magnitude in data."""
-        spectra_matrix = np.stack([
-            capture.spectrum for capture in captures.values()
-        ])
         frequency = next(iter(captures.values())).frequency_khz.copy()
         self.data.frequency_khz = frequency
-        self.data.spectrum = spectra_matrix.mean(axis=0)
+        self.data.spectrum = self._mean_arrays(capture.spectrum for capture in captures.values())
         self.data.amplitude_v = np.abs(self.data.spectrum)
 
     def average_amplitude_spectra(self, captures):
         """C: store mean spectral amplitudes in data.spectrum and amplitude_v."""
-        spectra_matrix = np.stack([
-            capture.spectrum for capture in captures.values()
-        ])
         frequency = next(iter(captures.values())).frequency_khz.copy()
         self.data.frequency_khz = frequency
-        self.data.spectrum = np.abs(spectra_matrix).mean(axis=0)
+        self.data.spectrum = self._mean_arrays(np.abs(capture.spectrum) for capture in captures.values())
         self.data.amplitude_v = self.data.spectrum
 
     def average_power_spectra(self, captures):
         """D: store mean squared amplitudes in power_v2 and RMS amplitudes in V."""
-        spectra_matrix = np.stack([
-            capture.spectrum for capture in captures.values()
-        ])
         frequency = next(iter(captures.values())).frequency_khz.copy()
         self.data.frequency_khz = frequency
-        self.data.power_v2 = (np.abs(spectra_matrix) ** 2).mean(axis=0)
+        self.data.power_v2 = self._mean_arrays(
+            np.abs(capture.spectrum) ** 2 for capture in captures.values()
+        )
         self.data.spectrum = np.sqrt(self.data.power_v2)
         self.data.amplitude_v = self.data.spectrum

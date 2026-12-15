@@ -52,11 +52,12 @@ class SaveDataTests(unittest.TestCase):
 
     def test_saves_every_capture_field_without_pickle(self):
         config = deepcopy(DEFAULTS)
+        config["mode"] = "dummy"
         config["I/O"]["write_directory"] = Path("outputs/test")
         config["noise"]["seed"] = np.int64(42)
         with tempfile.TemporaryDirectory() as directory:
             run = save_data(self.results, self.captures, Path(directory) / "nested", config=config)
-            self.assertEqual(run.name, "run1")
+            self.assertEqual(run.name, "Dummy_1")
             self.assertEqual({path.name for path in run.iterdir()},
                              {"analysis.npz", "results.csv", "config.yaml"})
             path = run / "analysis.npz"
@@ -91,6 +92,15 @@ class SaveDataTests(unittest.TestCase):
                                 else:
                                     np.testing.assert_array_equal(archive[key], value)
 
+    def test_modes_get_independent_run_numbers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for index in (1, 2):
+                for mode, prefix in (("record", "Record"), ("dummy", "Dummy"),
+                                     ("experimental", "Exp"), ("read", "Read")):
+                    config = dict(DEFAULTS, mode=mode)
+                    run = save_data({}, {}, directory, config=config, save_npz=False)
+                    self.assertEqual(run.name, f"{prefix}_{index}")
+
     def test_repeated_saves_preserve_earlier_archives(self):
         with tempfile.TemporaryDirectory() as directory:
             legacy = Path(directory) / "analysis_1.npz"
@@ -99,7 +109,7 @@ class SaveDataTests(unittest.TestCase):
             before = {path.name: path.read_bytes() for path in first.iterdir()}
             self.results["time"].snr_db = 35.0
             second = save_data(self.results, self.captures, directory)
-            self.assertEqual(second.name, "run2")
+            self.assertEqual(second.name, first.name.removesuffix("_1") + "_2")
             self.assertEqual(legacy.read_bytes(), b"Existing standalone archive")
             self.assertEqual({path.name: path.read_bytes() for path in first.iterdir()}, before)
             with np.load(second / "analysis.npz", allow_pickle=False) as archive:
@@ -184,7 +194,7 @@ class SaveDataTests(unittest.TestCase):
                 inputs[path] = path.read_bytes()
 
             def plot(results, captures, plot_write_directory, config, *, snr_n=None):
-                self.assertEqual(plot_write_directory, write_directory / "run1")
+                self.assertEqual(plot_write_directory, write_directory / "Read_1")
                 self.assertTrue((plot_write_directory / "results.csv").is_file())
                 self.assertTrue((plot_write_directory / "config.yaml").is_file())
                 archives = list(plot_write_directory.glob("analysis.npz"))
@@ -236,14 +246,14 @@ class SaveDataTests(unittest.TestCase):
             config, output = self.prepare_run(directory)
             with patch("socket.create_connection", side_effect=AssertionError("Unexpected hardware")):
                 main.main(config)
-                first = output / "run1"
+                first = output / "Read_1"
                 before = {path.name: path.read_bytes() for path in first.iterdir()}
                 main.main(config)
             expected = {"analysis.npz", "results.csv", "config.yaml", "method_b.png"}
             self.assertEqual(set(before), expected)
             self.assertEqual({path.name: path.read_bytes() for path in first.iterdir()}, before)
-            self.assertEqual({path.name for path in (output / "run2").iterdir()}, expected)
-            self.assertEqual({path.name for path in output.iterdir()}, {"run1", "run2"})
+            self.assertEqual({path.name for path in (output / "Read_2").iterdir()}, expected)
+            self.assertEqual({path.name for path in output.iterdir()}, {"Read_1", "Read_2"})
             self.assertEqual(yaml.safe_load((first / "config.yaml").read_text()), config)
             summary = pd.read_csv(first / "results.csv")
             self.assertEqual(summary["method"].tolist(), ["complex_spectra"])
@@ -262,4 +272,4 @@ class SaveDataTests(unittest.TestCase):
                     expected.add("analysis.npz")
                 if save_plots:
                     expected.add("method_b.png")
-                self.assertEqual({path.name for path in (output / "run1").iterdir()}, expected)
+                self.assertEqual({path.name for path in (output / "Read_1").iterdir()}, expected)

@@ -300,13 +300,12 @@ class PeakAnalysisTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'no frequency bins'):
             self.processor.peak_fwhm(band_khz=(10, 20))
 
-    def test_width_rejects_missing_crossings_and_clears_previous_result(self):
+    def test_missing_crossings_return_none_and_clear_previous_width(self):
         for amplitudes in ([1, 0.5, 0], [0, 0.5, 1], [0.8, 1, 0.8], [0, 0, 0]):
             with self.subTest(amplitudes=amplitudes):
                 self.spectrum([0, 1, 2], amplitudes)
                 self.capture.fwhm = 42
-                with self.assertRaises(ValueError):
-                    self.processor.peak_fwhm()
+                self.assertIsNone(self.processor.peak_fwhm())
                 self.assertIsNone(self.capture.fwhm)
 
     def test_width_is_a_dataclass_field_and_starts_unset_on_fresh_capture(self):

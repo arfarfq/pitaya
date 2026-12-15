@@ -141,6 +141,6 @@ class MainSnrSweepTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             self.captures(directory)
             main.main(self.config)
-            run = Path(self.config["I/O"]["write_directory"]) / "run1"
+            run = Path(self.config["I/O"]["write_directory"]) / "Read_1"
             self.assertEqual({path.name for path in run.iterdir()},
                              {"analysis.npz", "results.csv", "config.yaml", "snr_plot.png"})

@@ -88,7 +88,11 @@ The `experimental` section controls:
 
 For example, the default 0–0.8 V pulse triggers when IN1 rises through 0.4 V. Pulse timing uses the 16,384-point generator buffer. Experimental mode uses its own pulse and duration settings independently of `waveform` and generated noise.
 
-**One pulse is sent per capture.** For a single experiment, use `averaging.N: 1` and `averaging.snr_sweep: false`.
+**`averaging.N` counts planned pulse attempts.** A missed IN1 rising edge uses one attempt. After cleanup the software checks that OUT1 is disabled and the board reports zero SCPI errors. The next attempt must arm successfully before firing. A successful capture resets the consecutive timeout count. Acquisition stops at `experimental.max_consecutive_timeouts` (default 3), and any valid captures proceed to analysis. Connection, cleanup, post-trigger acquisition, and disk-write errors stop the run immediately.
+
+With data saving enabled, `attempts.jsonl` records attempt outcomes and raw CSV filenames retain their original attempt numbers. The summary uses the valid capture count, and the sweep skips counts above it. If all attempts miss, the run reports an error and preserves the log.
+
+For a single experiment, use `averaging.N: 1` and `averaging.snr_sweep: false`.
 
 ## Plots and saved results
 
@@ -108,15 +112,18 @@ Relative paths resolve from the directory where you run the command. `plot.enabl
 
 `single_signal`, `average_signal`, and `single_vs_average` control waveform plots; the latter two require `time` averaging. Spectrum `_log` plots show dB relative to 1 V peak: `20*log10(amplitude / 1 V)` for A–C and `10*log10(squared amplitude / 1 V²)` for D. Linear D plots show V², not a power spectral density.
 
-When either data or plot saving is enabled, each run creates a new directory:
+When either data or plot saving is enabled, each run creates a new directory. Each mode is numbered independently starting at 1, using `Record_i`, `Dummy_i`, `Exp_i`, or `Read_i`:
 
 ```text
-outputs/build/run1/
+outputs/build/Dummy_1/
+  captures/          # individual CSVs for record, experimental, or dummy with data saving enabled
   analysis.npz       # if I/O.save_data is true
   results.csv
   config.yaml
   ... selected PNGs # if plot.enabled and plot.save are true
 ```
+
+With `I/O.save_data: true`, acquisition modes write the effective config first and publish each completed `captures/capture_<n>.csv` before starting the next repetition. If acquisition or analysis stops, set `mode: read` and point `I/O.read` at that run’s `captures/` directory to process the completed captures. Set `averaging.N: null` to use them all and disable the sweep if its counts exceed the available captures. During final processing, allow space in the run directory for temporary disk-backed FFT arrays as well as the raw CSVs and final archive.
 
 - **NPZ:** Original captures, their FFTs, selected averaged results, metrics, and metadata including the config. Keys use `captures/<index>/<field>` and `results/<method>/<field>`, plus `metadata_json`. Load with `np.load(path, allow_pickle=False)`.
 - **CSV:** One row per selected method, containing capture count, SNR, noise floor, FWHM, fundamental frequency, and harmonics. It duplicates summary information from the NPZ and excludes waveform/spectrum arrays.

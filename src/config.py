@@ -164,6 +164,10 @@ def validate_config(config):
     if not isinstance(mode, str) or mode not in ("record", "dummy", "read", "experimental"):
         errors.append("mode must be 'record', 'dummy', 'read', or 'experimental'")
 
+    experimental = config.get("experimental")
+    if isinstance(experimental, Mapping) and "max_consecutive_timeouts" in experimental:
+        schema["experimental"]["max_consecutive_timeouts"] = pos_int
+
     waveform = config.get("waveform")
     if isinstance(waveform, Mapping) and (
         waveform.get("type") == "sine" or "sine_frequency_hz" in waveform

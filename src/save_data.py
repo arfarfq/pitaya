@@ -6,7 +6,9 @@ from dataclasses import fields
 from datetime import datetime, timezone
 from itertools import count
 from pathlib import Path
+import os
 import shutil
+from tempfile import TemporaryDirectory
 import re
 import numpy as np
 import yaml
@@ -15,10 +17,13 @@ from src.config import DEFAULTS
 from src.data_processor import Capture
 
 
-def create_run_directory(output_dir):
-    """Reserve the first unused run<i> directory without changing earlier runs."""
+def create_run_directory(output_dir, mode=None):
+    """Reserve the first unused numbered directory for this run mode."""
+    if mode is None:
+        mode = DEFAULTS["mode"]
+    prefix = {"record": "Record", "dummy": "Dummy", "experimental": "Exp", "read": "Read"}[mode]
     for index in count(1):
-        directory = Path(output_dir) / f"run{index}"
+        directory = Path(output_dir) / f"{prefix}_{index}"
         try:
             directory.mkdir(parents=True, exist_ok=False)
         except FileExistsError:
@@ -26,7 +31,36 @@ def create_run_directory(output_dir):
         return directory
 
 
-def save_data(results, captures, output_dir, *, config=None, save_npz=True):
+def json_value(value):
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, np.generic):
+        return value.item()
+    raise TypeError(f"Cannot serialize {type(value).__name__} in run metadata")
+
+def start_capture_run(output_dir, config):
+    directory = create_run_directory(output_dir, config["mode"])
+    snapshot = json.loads(json.dumps(config, default=json_value, allow_nan=False))
+    (directory / "config.yaml").write_text(yaml.safe_dump(snapshot, sort_keys=False), encoding="utf-8")
+    (directory / "captures").mkdir()
+    return directory
+
+
+def save_raw_capture(path, time_s, voltage_v):
+    """Publish a complete CSV before starting the next acquisition."""
+    partial = path.with_suffix(".partial")
+    try:
+        with partial.open("x", encoding="ascii") as output:
+            np.savetxt(output, np.column_stack((time_s, voltage_v)), delimiter=",",
+                       header="time_s,voltage_v", comments="")
+            output.flush()
+            os.fsync(output.fileno())
+        partial.replace(path)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def save_data(results, captures, output_dir, *, config=None, save_npz=True, run_directory=None):
     """Create a run directory, write its data/summary/config, and return the directory.
 
     analysis.npz preserves every Capture field. results.csv contains one row per
@@ -62,13 +96,6 @@ def save_data(results, captures, output_dir, *, config=None, save_npz=True):
                 if array.dtype.hasobject:
                     raise ValueError(f"{key} cannot be saved as an object array")
                 payload[key] = array
-
-    def json_value(value):
-        if isinstance(value, Path):
-            return str(value)
-        if isinstance(value, np.generic):
-            return value.item()
-        raise TypeError(f"Cannot serialize {type(value).__name__} in run metadata")
 
     metadata = {
         "format_version": 1,
@@ -106,19 +133,23 @@ def save_data(results, captures, output_dir, *, config=None, save_npz=True):
             "harmonics": json.dumps(harmonics, default=json_value, allow_nan=False),
         })
 
-    directory = create_run_directory(output_dir)
+    directory = run_directory or create_run_directory(output_dir, config["mode"])
     try:
-        if save_npz:
-            with (directory / "analysis.npz").open("xb") as output_file:
-                np.savez_compressed(output_file, **payload)
-        with (directory / "results.csv").open("x", newline="", encoding="utf-8") as summary:
-            writer = csv.DictWriter(summary, fieldnames=columns)
-            writer.writeheader()
-            writer.writerows(rows)
-        (directory / "config.yaml").write_text(config_yaml, encoding="utf-8")
+        with TemporaryDirectory(dir=directory) as temp:
+            staging = Path(temp)
+            if save_npz:
+                with (staging / "analysis.npz").open("xb") as output_file:
+                    np.savez_compressed(output_file, **payload)
+            with (staging / "results.csv").open("x", newline="", encoding="utf-8") as summary:
+                writer = csv.DictWriter(summary, fieldnames=columns)
+                writer.writeheader()
+                writer.writerows(rows)
+            (staging / "config.yaml").write_text(config_yaml, encoding="utf-8")
+            for path in staging.iterdir():
+                path.replace(directory / path.name)
     except BaseException:
-        # Only this newly reserved run belongs to this save operation.
-        shutil.rmtree(directory)
+        if run_directory is None:
+            shutil.rmtree(directory)
         raise
     return directory
 

@@ -114,20 +114,51 @@ class SavedCaptureWorkflowTests(unittest.TestCase):
         self.config["noise"].update(enabled=True, seed=42)
         self.save_capture("capture_1.csv", self.voltage)
         existing = (Path(self.directory.name) / "capture_1.csv").read_bytes()
-        with (
-            patch("socket.create_connection", side_effect=AssertionError("Unexpected hardware")),
-            patch("main.fft_agg", wraps=main.fft_agg) as fft,
-        ):
+        with patch("socket.create_connection", side_effect=AssertionError("Unexpected hardware")):
             main.main(self.config)
-        captures = fft.call_args.args[0]
-        self.assertFalse(np.array_equal(captures[0].voltage_v, captures[1].voltage_v))
+        run = Path(self.config["I/O"]["write_directory"]) / "Dummy_1"
+        captures = [np.loadtxt(path, delimiter=",", skiprows=1)
+                    for path in main.saved_capture_paths(run / "captures")]
+        self.assertEqual(len(captures), 2)
+        self.assertFalse(np.array_equal(captures[0][:, 1], captures[1][:, 1]))
         self.assertEqual((Path(self.directory.name) / "capture_1.csv").read_bytes(), existing)
-        archives = list(Path(self.config["I/O"]["write_directory"]).glob("run*/analysis.npz"))
+        archives = list(Path(self.config["I/O"]["write_directory"]).glob("Dummy_*/analysis.npz"))
         self.assertEqual(len(archives), 1)
         self.assertEqual(len(list(Path(self.directory.name).glob("capture_*.csv"))), 1)
         with np.load(archives[0], allow_pickle=False) as saved:
-            for index, capture in captures.items():
-                np.testing.assert_array_equal(saved[f"captures/{index}/voltage_v"], capture.voltage_v)
+            for index, samples in enumerate(captures):
+                np.testing.assert_array_equal(saved[f"captures/{index}/voltage_v"], samples[:, 1])
+
+    def test_timeout_preserves_completed_experimental_capture_for_replay(self):
+        self.config["mode"] = "experimental"
+        self.config["I/O"]["save_data"] = True
+        self.config["averaging"]["N"] = 2
+        run = Path(self.config["I/O"]["write_directory"]) / "Exp_1"
+        def acquisitions():
+            yield self.time, self.voltage
+            self.assertTrue((run / "config.yaml").is_file())
+            self.assertTrue((run / "captures/capture_1.csv").is_file())
+            raise TimeoutError("second trigger")
+        with patch.object(main.RecordTransient, "run", side_effect=acquisitions()):
+            with self.assertRaisesRegex(TimeoutError, "second trigger"):
+                main.main(self.config)
+        self.assertEqual(len(main.saved_capture_paths(run / "captures")), 1)
+        self.config["mode"] = "read"
+        self.config["I/O"].update(read=str(run / "captures"), save_data=False)
+        results = main.main(self.config)
+        np.testing.assert_allclose(results["time"].voltage_v, self.voltage, atol=1e-15)
+
+    def test_analysis_failure_preserves_all_raw_captures(self):
+        self.config["mode"] = "record"
+        self.config["I/O"]["save_data"] = True
+        self.config["averaging"]["N"] = 2
+        with patch.object(main.RecordTransient, "run", return_value=(self.time, self.voltage)):
+            with patch("main.analyse", side_effect=ValueError("analysis failed")):
+                with self.assertRaisesRegex(ValueError, "analysis failed"):
+                    main.main(self.config)
+        run = Path(self.config["I/O"]["write_directory"]) / "Record_1"
+        self.assertEqual(len(main.saved_capture_paths(run / "captures")), 2)
+        self.assertFalse((run / "analysis.npz").exists())
 
     def test_hardware_recording_processes_returned_captures_without_saving(self):
         self.config["mode"] = "record"

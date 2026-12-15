@@ -15,6 +15,10 @@ import numpy as np
 import matplotlib.pyplot as plt
 
 
+class TriggerMissed(TimeoutError):
+    """IN1 stayed below the trigger condition through the experimental deadline."""
+
+
 class RecordTransient:
     """Manage preparation, upload and capture of one transient experiment."""
 
@@ -224,6 +228,7 @@ class RecordTransient:
                         raise ConnectionError("Red Pitaya closed the connection")
                     return reply.decode("ascii").strip()
 
+                missed_trigger = False
                 try:
                     send("OUTPUT1:STATE OFF")
                     send("ACQ:RST")
@@ -268,7 +273,8 @@ class RecordTransient:
                             if status != "WAIT":
                                 raise RuntimeError(f"Unexpected IN1 trigger status: {status}")
                             if time.monotonic() >= trigger_deadline:
-                                raise TimeoutError("Capture timed out waiting for the IN1 threshold crossing")
+                                missed_trigger = True
+                                raise TriggerMissed("Capture timed out waiting for the IN1 threshold crossing")
                             time.sleep(poll_interval_s)
 
                     # Allow the physical recording duration plus a timeout margin.
@@ -301,6 +307,11 @@ class RecordTransient:
                     send("ACQ:STOP")
                     send("ACQ:AXI:SOUR1:ENable OFF")
                     send("OUTPUT1:STATE OFF")
+                    if missed_trigger:
+                        if query("OUTPUT1:STATE?").upper() not in ("0", "OFF"):
+                            raise RuntimeError("Could not confirm OUT1 disabled after trigger timeout")
+                        if int(query("SYST:ERR:COUN?")) != 0:
+                            raise RuntimeError("Board reported a SCPI error after trigger timeout")
 
         # Publish results only after the complete capture has been downloaded.
         self.time_s, self.voltage_v = time_s, voltage_v

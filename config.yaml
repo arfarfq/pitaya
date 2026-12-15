@@ -48,17 +48,18 @@ experimental:
   pulse_high_v: 0.8
   trigger_level_v: 0.4 # IN1 rising edge: ACQ:TRIG CH1_PE
   trigger_hysteresis_v: 0.005
+  max_consecutive_timeouts: 3 # stop issuing pulses after this many consecutive missed IN1 triggers
   trigger_timeout_s: 30.0 # wait for the physical IN1 threshold crossing
 
 I/O:
-  save_data: true # NPZ, results CSV, and config under write_directory/run<i>/
+  save_data: true # NPZ, results CSV, and config under the mode-specific run directory
   read: data/noise
   write_directory: outputs/build
 
 plot:
   enabled: true # master switch for all plots
   show: false # open figure windows
-  save: true # PNGs alongside the other files in write_directory/run<i>/
+  save: true # PNGs alongside the other files in the mode-specific run directory
   figsize: [10, 4]
   linewidth: 0.7
   grid_alpha: 0.3
